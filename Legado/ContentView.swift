@@ -8,28 +8,33 @@ struct ContentView: View {
             NavigationStack {
                 BookshelfView()
             }
+            .lgFrostedTabBar()
             .tabItem {
                 Label("书架", systemImage: "books.vertical.fill")
             }
 
             NavigationStack {
-                SourceListView()
+                DiscoverView()
             }
+            .lgFrostedTabBar()
             .tabItem {
-                Label("书源", systemImage: "server.rack")
+                Label("发现", systemImage: "safari.fill")
             }
+
             NavigationStack {
                 SubscriptionSourceListView()
             }
+            .lgFrostedTabBar()
             .tabItem {
-                Label("订阅源", systemImage: "antenna.radiowaves.left.and.right")
+                Label("订阅", systemImage: "dot.radiowaves.left.and.right")
             }
 
             NavigationStack {
                 MyView()
             }
+            .lgFrostedTabBar()
             .tabItem {
-                Label("我的", systemImage: "person.crop.circle")
+                Label("我的", systemImage: "person.crop.circle.fill")
             }
         }
         // startBrowserAwait 的 WebView 载体（起点 Cookie 验证等场景）

@@ -39,6 +39,7 @@ struct BookshelfView: View {
                 listShelf
             }
         }
+        .background(LGDesign.pageBackground)
         .navigationTitle("书架（\(bookStore.books.count)）")
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
@@ -57,11 +58,6 @@ struct BookshelfView: View {
                             Text(selection.count == bookStore.books.count ? "取消全选" : "全选")
                         }
                     } else {
-                        Button {
-                            showSearch = true
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                        }
                         Menu {
                             Button {
                                 DocumentImporter.present(
@@ -175,8 +171,9 @@ struct BookshelfView: View {
                 ContentUnavailableView(
                     "书架还是空的",
                     systemImage: "books.vertical",
-                    description: Text("右上角 + ：本地导入 / URL 添加书籍；🔍 可按书源搜索")
+                    description: Text("顶部搜索框：按书源搜索；右上角 + ：本地导入 / URL 添加书籍")
                 )
+                .allowsHitTesting(false)
             }
         }
         .alert("提示", isPresented: $showMsg) {
@@ -207,12 +204,7 @@ struct BookshelfView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(book.format.rawValue.uppercased())
-                    .font(.caption2)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.quaternary)
-                    .clipShape(Capsule())
+                LGTag(text: book.format.rawValue.uppercased())
                 // 展开/收起详情
                 Button {
                     if expandedIDs.contains(book.id) { expandedIDs.remove(book.id) }
@@ -240,30 +232,54 @@ struct BookshelfView: View {
 
     // MARK: - 列表 / 网格渲染
 
-    private var listShelf: some View {
-        List {
-            ForEach(bookStore.books) { book in
-                bookRow(book)
-            }
-            .onDelete { offsets in
-                bookStore.delete(at: offsets)
+    /// 书架顶部搜索入口（参考小浣熊阅读：搜索放在书架顶部）。选择态下隐藏。
+    @ViewBuilder
+    private var searchHeader: some View {
+        if !isSelecting {
+            LGSearchEntry(placeholder: "搜索书名 / 作者（全部书源）") {
+                showSearch = true
             }
         }
+    }
+
+    private var listShelf: some View {
+        List {
+            if !isSelecting {
+                searchHeader
+                    .listRowInsets(EdgeInsets(top: LGDesign.Spacing.sm, leading: 0,
+                                              bottom: LGDesign.Spacing.sm, trailing: 0))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
+            Section {
+                ForEach(bookStore.books) { book in
+                    bookRow(book)
+                }
+                .onDelete { offsets in
+                    bookStore.delete(at: offsets)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
     }
 
     private var gridShelf: some View {
         ScrollView {
-            LazyVGrid(columns: gridColumns, spacing: 16) {
-                ForEach(bookStore.books) { book in
-                    gridCell(book)
+            VStack(spacing: LGDesign.Spacing.md) {
+                searchHeader
+                LazyVGrid(columns: gridColumns, spacing: LGDesign.Spacing.md) {
+                    ForEach(bookStore.books) { book in
+                        gridCell(book)
+                    }
                 }
             }
-            .padding(16)
+            .padding(LGDesign.Spacing.lg)
         }
     }
 
     private var gridColumns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 12), count: shelfSettings.gridColumns)
+        Array(repeating: GridItem(.flexible(), spacing: LGDesign.Spacing.md), count: shelfSettings.gridColumns)
     }
 
     /// 网格封面尺寸：列数越多封面越小（保持 1:1.4 书籍比例）
@@ -290,14 +306,10 @@ struct BookshelfView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
-        .padding(8)
         .frame(maxWidth: .infinity)
-        .background(
-            isSelecting && selection.contains(book.id)
-                ? Color.accentColor.opacity(0.12)
-                : Color.clear
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .lgCard(padding: LGDesign.Spacing.sm,
+                radius: LGDesign.Radius.card,
+                highlighted: isSelecting && selection.contains(book.id))
         .contentShape(Rectangle())
         .onTapGesture {
             if isSelecting {
