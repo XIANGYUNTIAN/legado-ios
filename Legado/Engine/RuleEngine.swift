@@ -610,7 +610,7 @@ final class RuleEngine {
         context.setObject(NSNumber(value: page), forKeyedSubscript: "page" as NSString)
         context.setObject(keyword, forKeyedSubscript: "searchKey" as NSString)
         setupJSContext(context, content: "", result: initialResult)
-        let value = context.evaluateScript(js)
+        let value = context.evaluateScript(Self.rewriteJavaIdioms(js))
         if let exception = context.exception {
             context.exception = nil
             throw RuleError.jsError(exception.toString())
@@ -643,6 +643,62 @@ final class RuleEngine {
     var Packages = { java: { net: { URLDecoder: { decode: function(s){ try{ return decodeURIComponent(s); }catch(e){ return s; } } } } } };
     """
 
+    /// Java 语义兼容垫片（参考六阅 1.0.7 的书源兼容修复）：
+    /// - 列表结果补 `toArray()` / `toArrayList()` / `size()` / `get()` 等 Java 集合方法；
+    /// - 字符串补 `contains` / `equals` / `isEmpty` / `matches` / `getBytes()`；
+    /// - 列表元素在本引擎里是 HTML 字符串，补 `attr(name)` 从首个标签解析属性；
+    /// - `getBytes()` 返回有符号字节数组，`String(bytes)` 按 UTF-8 解码（Java `new String(byte[])` 语义）。
+    /// `xxx.length()` 无法靠原型修补（JS 字符串 length 是只读属性），由 `rewriteJavaIdioms` 在求值前改写。
+    private static let javaCompatShims = #"""
+(function(){
+  function def(proto, name, fn){ if (!Object.prototype.hasOwnProperty.call(proto, name)) { try { Object.defineProperty(proto, name, { value: fn, writable: true, configurable: true, enumerable: false }); } catch(e){} } }
+  function utf8Decode(bytes){
+    var out = '', i = 0;
+    while (i < bytes.length) {
+      var c = bytes[i++] & 0xff;
+      if (c < 0x80) { out += String.fromCharCode(c); }
+      else if (c < 0xe0) { out += String.fromCharCode(((c & 0x1f) << 6) | (bytes[i++] & 0x3f)); }
+      else if (c < 0xf0) { out += String.fromCharCode(((c & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f)); }
+      else { var cp = ((c & 0x07) << 18) | ((bytes[i++] & 0x3f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f); cp -= 0x10000; out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff)); }
+    }
+    return out;
+  }
+  function javaBytes(arr){ Object.defineProperty(arr, 'toString', { value: function(){ return utf8Decode(this); }, enumerable: false, configurable: true, writable: true }); return arr; }
+  var AP = Array.prototype, SP = String.prototype;
+  def(AP, 'toArray', function(){ return this.slice(); });
+  def(AP, 'toArrayList', function(){ return this.slice(); });
+  def(AP, 'size', function(){ return this.length; });
+  def(AP, 'get', function(i){ return this[i]; });
+  def(AP, 'isEmpty', function(){ return this.length === 0; });
+  def(AP, 'add', function(v){ this.push(v); return true; });
+  def(AP, 'contains', function(v){ return this.indexOf(v) >= 0; });
+  def(SP, 'contains', function(s){ return this.indexOf(String(s)) >= 0; });
+  def(SP, 'equals', function(s){ return String(this) === String(s); });
+  def(SP, 'equalsIgnoreCase', function(s){ return String(this).toLowerCase() === String(s).toLowerCase(); });
+  def(SP, 'isEmpty', function(){ return this.length === 0; });
+  def(SP, 'matches', function(re){ try { return new RegExp('^(?:' + re + ')$').test(String(this)); } catch(e){ return false; } });
+  def(SP, 'getBytes', function(){
+    var s = unescape(encodeURIComponent(String(this))), out = [];
+    for (var i = 0; i < s.length; i++) { var b = s.charCodeAt(i); out.push(b > 127 ? b - 256 : b); }
+    return javaBytes(out);
+  });
+  def(SP, 'attr', function(name){
+    var m = String(this).match(/^\s*<[^>]*>/); if (!m) return '';
+    var re = new RegExp('\\s' + String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i');
+    var r = m[0].match(re); return r ? (r[1] != null ? r[1] : (r[2] != null ? r[2] : r[3])) : '';
+  });
+  if (typeof Packages !== 'undefined' && Packages.java) {
+    Packages.java.lang = Packages.java.lang || {};
+    Packages.java.lang.String = function(v){ return new String((v && typeof v === "object" && v.length !== undefined && typeof v[0] === "number") ? utf8Decode(v) : String(v)); };
+  }
+})();
+"""#
+
+    /// 求值前改写 JS 中无法靠垫片兼容的 Java 写法：`s.length()` → `s.length`
+    static func rewriteJavaIdioms(_ js: String) -> String {
+        js.replacingOccurrences(of: #"\.length\(\s*\)"#, with: ".length", options: .regularExpression)
+    }
+
     /// 是否已注入全局辅助函数与 jsLib（每个 JSContext 只注入一次）
     private var didInjectHelpers = false
 
@@ -663,8 +719,9 @@ final class RuleEngine {
         // 注入全局辅助函数 + 书源 jsLib（首次求值才注入，避免重复）
         if !didInjectHelpers {
             context.evaluateScript(Self.contextHelpers)
+            context.evaluateScript(Self.javaCompatShims)
             if let jsLib = jsBridge.jsLib, !jsLib.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                context.evaluateScript(jsLib)
+                context.evaluateScript(Self.rewriteJavaIdioms(jsLib))
             }
             didInjectHelpers = true
         }
@@ -706,7 +763,7 @@ final class RuleEngine {
     }
 
     private func evaluateJSInContext(_ context: JSContext, js: String) throws -> Any? {
-        let value = context.evaluateScript(Self.wrapJSForCompletionValue(js))
+        let value = context.evaluateScript(Self.wrapJSForCompletionValue(Self.rewriteJavaIdioms(js)))
         if let exception = context.exception {
             context.exception = nil
             throw RuleError.jsError(exception.toString())
