@@ -1,16 +1,6 @@
 import Foundation
 
 
-/// searchUrl 解析结果：`url,{"method":...,"body":...,"headers":...,"charset":...}`。
-struct ParsedSearchRequest {
-    let url: String
-    let method: String
-    let body: String?
-    let headers: [String: String]
-    /// searchUrl 选项的 charset（如 gbk）；nil 表示未声明
-    let charset: String?
-}
-
 /// 单源搜索的失败记录（用于逐源报错展示）
 struct SourceSearchError: Identifiable {
     let id = UUID()
@@ -300,45 +290,9 @@ enum SearchCoordinator {
         return "其他(含原始错误)"
     }
 
-    // MARK: - searchUrl 三阶段流水线（对齐 legado AnalyzeUrl）
+    // MARK: - searchUrl 求值（对齐 legado AnalyzeUrl，见 Engine/AnalyzeUrl.swift）
 
-    /// 阶段一：`@js:` / `<js>` 求值。绑定 key / page / baseUrl / java / source / result / cookie。
-    /// 非 JS 形态原样返回。
-    private static func analyzeSearchUrlJS(_ raw: String, engine: RuleEngine, keyword: String) throws -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        guard lower.contains("@js:") || trimmed.contains("<js>") else {
-            return raw
-        }
-        return try engine.evaluateSearchUrl(trimmed, keyword: keyword, page: 1)
-    }
-
-    /// 剥离 legado 的静态分页标记 `<,page/{{page}}/>`（及 `<,page/{{page}}>` 等变体）。
-    /// 该标记出现在部分书源 searchUrl 路径段中（如 `/<,page/{{page}}/>?s={{key}}`），
-    /// 属 legado 特有语法，iOS 未解析；残留的 `<`/`>` 会导致 URLSanitizer 拒绝、
-    /// 整源搜索报错归零。第一页搜索时该标记无实际参数贡献，直接移除即可生成合法 URL。
-    private static func stripLegadoPageMarker(_ urlString: String) -> String {
-        guard urlString.contains("<,page") else { return urlString }
-        guard let regex = try? NSRegularExpression(pattern: "<,page[^>]*>", options: []) else {
-            return urlString
-        }
-        let range = NSRange(urlString.startIndex..., in: urlString)
-        return regex.stringByReplacingMatches(in: urlString, options: [], range: range, withTemplate: "")
-    }
-
-    /// 阶段二：占位符替换。`{{key}}` / `searchKey` → 编码后关键词；`{{page}}` / `searchPage` → 页码。
-    private static func replaceKeyPage(_ urlString: String, keyword: String, page: Int = 1) -> String {
-        let encoded = encodeSearchKey(keyword)
-        var output = stripLegadoPageMarker(urlString)
-            .replacingOccurrences(of: "{{searchKey}}", with: "{{key}}")
-            .replacingOccurrences(of: "{{searchPage}}", with: "{{page}}")
-        output = output.replacingOccurrences(of: "{{key}}", with: encoded)
-        output = output.replacingOccurrences(of: "searchKey", with: encoded)
-        output = output.replacingOccurrences(of: "{{page}}", with: "\(page)")
-        output = output.replacingOccurrences(of: "searchPage", with: "\(page)")
-        return output
-    }
-
+    /// 关键词的 UTF-8 百分号编码（保留给旧调用方；searchUrl 已改由 AnalyzeUrl 按 charset 逐字段编码）
     static let searchKeyAllowed: CharacterSet = {
         var allowed = CharacterSet.urlQueryAllowed
         allowed.insert("/")
@@ -365,57 +319,31 @@ enum SearchCoordinator {
         engine.setBaseUrl(source.bookSourceUrl)
         engine.setChapter(title: nil, nextUrl: nil)
 
-        // JS 求值（@js/<js> searchUrl 桥网络）必须脱离 Swift 协作线程池执行：
+        // searchUrl → 请求（legado AnalyzeUrl：JS / {{}} / <,> 分页 / ,{选项} / charset 编码 / 相对地址）。
+        // JS 求值（@js/<js> searchUrl、动态 header 桥网络）必须脱离 Swift 协作线程池执行：
         // 桥内 runSyncNetwork 用信号量同步等网络，会阻塞当前线程；若阻塞协作池线程，
         // 而网络续体（Task.detached）又需协作池线程才能续跑，12 路并发下池被饿死、
         // 请求整体挂起——这是"Safari 能开、App 全超时/空响应"的根因之一。
-        // 改在全局并发队列上同步求值：阻塞的是全局队列线程（可安全阻塞、不会饿死池），
-        // 协作池保持空闲，桥网络续体得以续跑，信号量正常唤醒。
-        let jsEvaluated: String = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
+        // 改在全局并发队列上同步求值：阻塞的是全局队列线程（可安全阻塞、不会饿死池）。
+        let request: AnalyzedUrl = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<AnalyzedUrl, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
-                do { cont.resume(returning: try analyzeSearchUrlJS(rawSearchURL, engine: engine, keyword: keyword)) }
-                catch { cont.resume(throwing: error) }
+                do {
+                    let headers = AnalyzeUrl.sourceHeaders(source.header, engine: engine)
+                    cont.resume(returning: try AnalyzeUrl.analyze(
+                        rawSearchURL, key: keyword, page: 1,
+                        baseUrl: source.bookSourceUrl, headers: headers, engine: engine
+                    ))
+                } catch {
+                    cont.resume(throwing: error)
+                }
             }
         }
-        let urlStr = replaceKeyPage(jsEvaluated, keyword: keyword, page: 1)
-        let request = parseSearchRequest(raw: urlStr)
-
-        let isJSForm = rawSearchURL.lowercased().contains("@js:") || rawSearchURL.contains("<js>")
-        if !isJSForm {
-            let hasKeyPlaceholder = jsEvaluated.contains("{{key}}")
-                || jsEvaluated.contains("searchKey")
-                || urlStr.contains(encodeSearchKey(keyword))
-            guard hasKeyPlaceholder else {
-                throw NetworkError.invalidURL
-            }
-        }
-
-        let encoded = encodeSearchKey(keyword)
-        var finalURLString = request.url
-        finalURLString = finalURLString.replacingOccurrences(of: "{{key}}", with: encoded)
-        finalURLString = finalURLString.replacingOccurrences(of: "searchKey", with: encoded)
-        finalURLString = finalURLString.replacingOccurrences(of: "{{searchPage}}", with: "1")
-        finalURLString = finalURLString.replacingOccurrences(of: "searchPage", with: "1")
-        if finalURLString.contains("{{") || finalURLString.contains("}}") {
-            finalURLString = finalURLString
-                .replacingOccurrences(of: "{{", with: "%7B%7B")
-                .replacingOccurrences(of: "}}", with: "%7D%7D")
-        }
-        let finalURL: URL
-        if let sanitized = URLSanitizer.sanitize(finalURLString) {
-            finalURL = sanitized
-        } else if let base = URLSanitizer.sanitize(source.bookSourceUrl),
-                  let resolved = URL(string: finalURLString, relativeTo: base)?.absoluteURL {
-            finalURL = resolved
-        } else {
-            throw NetworkError.invalidURL
-        }
+        let finalURL = request.url
         guard let rules = source.ruleSearch, !(rules.bookList ?? "").isEmpty else {
             throw NetworkError.invalidURL
         }
 
-        var mergedHeaders = sourceHeaders(source)
-        for (key, value) in request.headers { mergedHeaders[key] = value }
+        var mergedHeaders = request.headers
         if mergedHeaders["Referer"] == nil && mergedHeaders["referer"] == nil,
            let base = URLSanitizer.sanitize(source.bookSourceUrl) {
             mergedHeaders["Referer"] = base.absoluteString
@@ -424,73 +352,62 @@ enum SearchCoordinator {
         // —— gbk/gb2312/gb18030 健壮解码：Swift 原生不支持 gbk，必须走 GB18030 ——
         // 这是「正常返回但 0 命中」类 gbk 书源（如烟锁重楼/eyushuwu）的根因：响应是 gbk 字节，
         // 若按 utf-8 解码会变成乱码，中文 class 名与文本全失效，选择器全部失配 → 0 命中。
-        let gb18030Encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x80000632)))
-        // 兜底：searchUrl 可能以 JSON 选项声明 charset（如 eyushuwu 的 { "charset":"gbk",... }），
-        // 若 parseSearchRequest 未解析出，则从此处补提取，避免 gbk 源走默认 utf-8 解码乱码。
-        var fallbackCharset: String?
-        if let start = rawSearchURL.firstIndex(of: "{"),
-           let end = rawSearchURL.lastIndex(of: "}") {
-            let sub = String(rawSearchURL[start...end])
-            if let d = sub.data(using: .utf8),
-               let opt = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                fallbackCharset = (opt["charset"] as? String)
-            }
-        }
-        let effectiveCharset = (request.charset?.isEmpty == false ? request.charset : fallbackCharset)?.lowercased()
+        let gb18030Encoding = NetworkService.encoding(named: "gb18030") ?? .utf8
+        let declaredCharset = request.charset?.lowercased()
 
-        /// gbk 家族一律用 GB18030 解码（Swift 原生支持，可解 gbk/gb2312/gb18030）；
-        /// 其余仍走原有 decodeText，再回落 utf-8。即使 decodeText 有缺陷，gbk 兜底也已生效。
-        func decodeBody(_ data: Data, charset: String?) -> String {
-            let declared = (charset?.isEmpty == false ? charset! : nil)?.lowercased() ?? effectiveCharset
-            if let d = declared, d.contains("gb") {
-                if let s = String(data: data, encoding: gb18030Encoding), !s.isEmpty { return s }
+        /// 声明了 charset 的按声明解码（gbk 家族一律 GB18030）；未声明的按响应头 / meta 自动探测。
+        func decodeBody(_ data: Data, response: HTTPURLResponse) throws -> String {
+            if let declared = declaredCharset, declared != "escape" {
+                if declared.contains("gb"), let s = String(data: data, encoding: gb18030Encoding), !s.isEmpty {
+                    return s
+                }
+                if let s = try? NetworkService.decodeText(data, charset: declared), !s.isEmpty { return s }
             }
-            if let c = charset, let s = try? NetworkService.decodeText(data, charset: c), !s.isEmpty { return s }
-            return String(data: data, encoding: .utf8) ?? ""
+            return try NetworkService.decodeText(data, charset: response.textEncodingName)
         }
 
-        let html: String
-        if request.method.uppercased() == "POST", let bodyTemplate = request.body {
-            var finalBody = bodyTemplate
-            finalBody = finalBody.replacingOccurrences(of: "{{key}}", with: encoded)
-            finalBody = finalBody.replacingOccurrences(of: "searchKey", with: encoded)
-            finalBody = finalBody.replacingOccurrences(of: "{{searchPage}}", with: "1")
-            finalBody = finalBody.replacingOccurrences(of: "searchPage", with: "1")
-            let useGB = (effectiveCharset?.contains("gb") ?? false)
-            let bodyData = finalBody.data(using: useGB ? gb18030Encoding : .utf8) ?? Data()
-            let (data, response) = try await NetworkService.shared.fetchDataWithBody(
-                from: finalURL, method: "POST", body: bodyData, headers: mergedHeaders, timeout: timeout
-            )
-            let decoded = decodeBody(data, charset: request.charset)
+        /// 单次抓取：webView 选项先走隐藏浏览器（JS 渲染 / 反爬页），取不到再退回 HTTP
+        func fetchOnce() async throws -> String {
+            if request.useWebView {
+                let rendered = await WebViewHtmlFetcher.html(
+                    url: finalURL, method: request.method, body: request.body,
+                    headers: mergedHeaders, webJs: request.webJs, timeout: min(timeout ?? 20, 20)
+                )
+                if !rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return rendered }
+            }
+            let fetched: (Data, HTTPURLResponse)
+            if request.method == "POST" {
+                fetched = try await NetworkService.shared.fetchDataWithBody(
+                    from: finalURL, method: "POST", body: request.body ?? Data(), headers: mergedHeaders, timeout: timeout
+                )
+            } else {
+                fetched = try await NetworkService.shared.fetchDataWithResponse(
+                    from: finalURL, headers: mergedHeaders, timeout: timeout
+                )
+            }
+            let (data, response) = fetched
+            let decoded = try decodeBody(data, response: response)
             guard !decoded.isEmpty else {
                 throw NSError(domain: "Search", code: -3,
-                              userInfo: [NSLocalizedDescriptionKey: "响应解码失败（charset=\(request.charset ?? effectiveCharset ?? "")）"])
+                              userInfo: [NSLocalizedDescriptionKey: "响应解码失败（charset=\(declaredCharset ?? response.textEncodingName ?? "")）"])
             }
-            html = decoded
-        } else if let charset = request.charset, !charset.isEmpty {
-            let (data, response) = try await NetworkService.shared.fetchDataWithResponse(
-                from: finalURL, headers: mergedHeaders, timeout: timeout
-            )
-            let decoded = decodeBody(data, charset: charset)
-            guard !decoded.isEmpty else {
-                throw NSError(domain: "Search", code: -3,
-                              userInfo: [NSLocalizedDescriptionKey: "响应解码失败（charset=\(charset)）"])
-            }
-            html = decoded
-        } else if let ec = effectiveCharset, ec.contains("gb") {
-            // 兜底：parseSearchRequest 未解析 charset，但 searchUrl JSON 选项声明了 gbk
-            let (data, response) = try await NetworkService.shared.fetchDataWithResponse(
-                from: finalURL, headers: mergedHeaders, timeout: timeout
-            )
-            let decoded = decodeBody(data, charset: ec)
-            guard !decoded.isEmpty else {
-                throw NSError(domain: "Search", code: -3,
-                              userInfo: [NSLocalizedDescriptionKey: "响应解码失败（charset=\(ec)）"])
-            }
-            html = decoded
-        } else {
-            html = try await NetworkService.shared.fetchText(from: finalURL, headers: mergedHeaders, timeout: timeout)
+            return decoded
         }
+
+        // legado 选项 retry：失败按次数重试（NetworkService 自身已对瞬时错误重试，这里覆盖 4xx/5xx 与解码失败）
+        var html = ""
+        var attempt = 0
+        while true {
+            do {
+                html = try await fetchOnce()
+                break
+            } catch {
+                if attempt >= request.retry || Task.isCancelled { throw error }
+                attempt += 1
+            }
+        }
+        // 解析阶段的 baseUrl 是搜索结果页地址（legado：analyzeRule.setRedirectUrl），JS 里的 baseUrl 与之一致
+        engine.setBaseUrl(finalURL.absoluteString)
 
         // 抽取（bookList/name 等规则，含 <js> 桥网络）同样脱离协作线程池，避免阻塞。
         // 整个抽取在全局队列上同步跑，嵌套的桥网络信号量等待也只阻塞该全局队列线程，
@@ -531,43 +448,6 @@ enum SearchCoordinator {
             }
         // 探针 URL：最终搜索 URL（含关键词替换后的成品），供 0 命中时人工验证
         return (ranked, finalURL.absoluteString)
-    }
-
-    /// 解析 legado 的 searchUrl：`url,{"method":"POST","body":"...","headers":{...}}`。
-    private static func parseSearchRequest(raw: String) -> ParsedSearchRequest {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let range = trimmed.range(of: ",{") else {
-            return ParsedSearchRequest(url: trimmed, method: "GET", body: nil, headers: [:], charset: nil)
-        }
-        let urlPart = String(trimmed[trimmed.startIndex..<range.lowerBound])
-        let optionsString = String(trimmed[range.lowerBound..<trimmed.endIndex]).dropFirst()
-        guard let data = optionsString.data(using: .utf8) else {
-            return ParsedSearchRequest(url: urlPart, method: "GET", body: nil, headers: [:], charset: nil)
-        }
-        let obj: [String: Any]?
-        if let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            obj = result
-        } else {
-            let converted = optionsString.replacingOccurrences(of: "'", with: "\"")
-            obj = try? JSONSerialization.jsonObject(
-                with: converted.data(using: .utf8) ?? Data()
-            ) as? [String: Any]
-        }
-        guard let obj else {
-            return ParsedSearchRequest(url: urlPart, method: "GET", body: nil, headers: [:], charset: nil)
-        }
-        let method = (obj["method"] as? String) ?? "GET"
-        let body = obj["body"] as? String
-        let charset = obj["charset"] as? String
-        var headers: [String: String] = [:]
-        if let h = obj["headers"] as? [String: String] {
-            headers = h
-        } else {
-            for (key, value) in obj where key != "method" && key != "body" {
-                headers[key] = String(describing: value)
-            }
-        }
-        return ParsedSearchRequest(url: urlPart, method: method, body: body, headers: headers, charset: charset)
     }
 
     /// 关键词与模式的匹配判定（用于「保留」结果，即结果级过滤）：
@@ -677,34 +557,6 @@ enum SearchCoordinator {
 
     private static func sourceLabel(_ source: BookSource) -> String {
         source.bookSourceName.isEmpty ? source.bookSourceUrl : source.bookSourceName
-    }
-
-    /// 解析书源 header 字段（JSON 字符串）为请求头字典。
-    private static func sourceHeaders(_ source: BookSource) -> [String: String] {
-        guard let raw = source.header?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let data = raw.data(using: .utf8) else {
-            return [:]
-        }
-        let obj: [String: Any]?
-        if let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            obj = result
-        } else {
-            let converted = raw.replacingOccurrences(of: "'", with: "\"")
-            obj = try? JSONSerialization.jsonObject(
-                with: converted.data(using: .utf8) ?? Data()
-            ) as? [String: Any]
-        }
-        guard let obj else { return [:] }
-        var result: [String: String] = [:]
-        for (key, value) in obj {
-            if let text = value as? String {
-                result[key] = text
-            } else {
-                result[key] = String(describing: value)
-            }
-        }
-        return result
     }
 
     /// 按 ruleSearch 提取结果：bookList 求值产元素列表（CSS / JSON / 正则 / JS），

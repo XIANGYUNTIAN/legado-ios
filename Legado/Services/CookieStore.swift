@@ -11,6 +11,8 @@ import JavaScriptCore
     func setCookie(_ url: String, _ cookie: String)
     func removeCookie(_ url: String)
     func cookie(_ url: String) -> String
+    /// legado cookie.getKey(url, key)：取某个 Cookie 的值
+    func getKey(_ url: String, _ key: String) -> String
 }
 
 @objc final class JsCookie: NSObject, JsCookieExports {
@@ -20,6 +22,9 @@ import JavaScriptCore
     func setCookie(_ url: String, _ cookie: String) { store.setCookie(url, cookie) }
     func removeCookie(_ url: String) { store.removeCookie(url) }
     func cookie(_ url: String) -> String { store.getCookie(url) }
+    func getKey(_ url: String, _ key: String) -> String {
+        JsJavaBridge.cookieValue(store.getCookie(url), name: key)
+    }
 }
 
 // MARK: - Cookie 存储

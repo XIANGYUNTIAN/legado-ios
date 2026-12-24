@@ -47,6 +47,8 @@ final class RuleEngine {
         jsBridge.engine = self
         jsBridge.jsContext = context
         context?.setObject(jsBridge, forKeyedSubscript: "java" as NSString)
+        // legado 全局 cache 对象（CacheManager：put / get / putMemory / getFromMemory …）
+        context?.setObject(JsCache(), forKeyedSubscript: "cache" as NSString)
         jsContext = context
         #endif
     }
@@ -97,31 +99,71 @@ final class RuleEngine {
     }
 
     /// searchUrl 的 JS 求值（对应 legado AnalyzeUrl.analyzeJs）：
-    /// 按 JS_PATTERN 切分，JS 段在绑定 key / page / baseUrl / java / source / result 下求值，
-    /// 非 JS 段原样保留，拼接为最终 URL 串。
+    /// 已改由 `AnalyzeUrl.evaluateJS` 实现（`@result` 串联、完成值语义），此处保留旧入口。
     func evaluateSearchUrl(_ rule: String, keyword: String, page: Int = 1) throws -> String {
-        // result 初始绑定：剥离 JS 标记后的规则串——legado 部分书源（如 69书吧）
-        // 写成 `<js>URL,{options};result;</js>`，靠 result 初始值取出 URL
-        var stripped = rule
-            .replacingOccurrences(of: "<js>", with: "")
-            .replacingOccurrences(of: "</js>", with: "")
-        if stripped.lowercased().hasPrefix("@js:") {
-            stripped = String(stripped.dropFirst(4))
-        }
-        var output = ""
-        for segment in splitSourceRule(rule) {
-            switch segment.mode {
-            case .js:
-                let value = try evalSearchUrlJS(
-                    segment.text, keyword: keyword, page: page, initialResult: stripped
-                )
-                output += stringValue(value)
-            default:
-                output += segment.text
-            }
-        }
-        return output
+        try AnalyzeUrl.evaluateJS(rule, key: keyword, page: page, engine: self)
     }
+
+    /// URL 场景的 JS 求值（AnalyzeUrl 的 `<js>` / `@js:` / `{{js}}` / 选项 `js`）：
+    /// 绑定 key / page / searchKey / searchPage / baseUrl / java / source / cookie / result。
+    ///
+    /// 返回值语义对齐 legado evalJS：取脚本**完成值**；完成值为 undefined / null 时
+    /// （如脚本以 `var x = …;` 结尾）回退读取 `result` 绑定。
+    /// 旧实现「优先读 result 绑定」——而 result 初值就是规则串本身，导致
+    /// `@js:'https://x.com/s?q='+key` 这类纯表达式脚本永远返回规则原文 →「链接格式不正确」。
+    func evalUrlJS(_ js: String, result: String, key: String?, page: Int?) throws -> String {
+        #if canImport(JavaScriptCore)
+        guard let context = jsContext else {
+            throw RuleError.unsupportedMode("js")
+        }
+        if let key {
+            context.setObject(key, forKeyedSubscript: "key" as NSString)
+            context.setObject(key, forKeyedSubscript: "searchKey" as NSString)
+        }
+        if let page {
+            context.setObject(NSNumber(value: page), forKeyedSubscript: "page" as NSString)
+            context.setObject(NSNumber(value: page), forKeyedSubscript: "searchPage" as NSString)
+        }
+        setupJSContext(context, content: jsContent ?? "", result: result)
+        let value = context.evaluateScript(Self.rewriteJavaIdioms(js))
+        if let exception = context.exception {
+            context.exception = nil
+            throw RuleError.jsError(exception.toString())
+        }
+        if let value, !value.isUndefined, !value.isNull {
+            return Self.jsValueText(value)
+        }
+        if let binding = context.objectForKeyedSubscript("result"),
+           !binding.isUndefined, !binding.isNull {
+            return Self.jsValueText(binding)
+        }
+        return ""
+        #else
+        throw RuleError.unsupportedMode("js")
+        #endif
+    }
+
+    #if canImport(JavaScriptCore)
+    /// JS 值 → 文本：整数型浮点去掉小数（legado `String.format("%.0f")`），对象 / 数组转 JSON
+    private static func jsValueText(_ value: JSValue) -> String {
+        if value.isNumber {
+            let number = value.toDouble()
+            if number.isFinite, number == number.rounded(), abs(number) < 1e15 {
+                return String(Int64(number))
+            }
+            return value.toString() ?? ""
+        }
+        if value.isObject, !value.isArray,
+           let dict = value.toObject() as? [String: Any],
+           JSONSerialization.isValidJSONObject(dict),
+           let data = try? JSONSerialization.data(withJSONObject: dict),
+           let text = String(data: data, encoding: .utf8) {
+            // `<js>` 直接返回 `{url:…, …}` 对象时按 JSON 处理
+            return text
+        }
+        return value.toString() ?? ""
+    }
+    #endif
 
     /// 对应 AnalyzeRule.getStringList
     func getStringList(_ rule: String, content: String, input: Any? = nil) throws -> [String] {
@@ -177,8 +219,10 @@ final class RuleEngine {
 
     /// 整串切分：`<js>...</js>` 与 `@js:...`（对应 splitSourceRule，任意位置切分）
     private func splitSourceRule(_ rule: String) -> [RuleSegment] {
-        // @js: 段改为非贪婪，止于 `,{`（选项后缀）或字符串末尾，避免把 `,{method,body}` 选项吞进 JS 段。
-        let pattern = "<js>([\\w\\W]*?)</js>|@js:([\\w\\W]*?)(?=,\\{|$)"
+        // legado JS_PATTERN：`@js:` 吞到规则末尾（贪婪）。
+        // 旧实现止于 `,{`，会把 `java.ajax(url + ',{"webView":true}')` 这类字符串里的选项截断成语法错误；
+        // 地址规则的 `,{选项}` 已由 AnalyzeUrl 单独处理，这里与 legado 保持一致。
+        let pattern = "<js>([\\w\\W]*?)</js>|@js:([\\w\\W]*)"
         guard let regex = try? NSRegularExpression(pattern: pattern) else {
             return [RuleSegment(mode: .plain, text: rule)]
         }
@@ -265,7 +309,7 @@ final class RuleEngine {
         }
 
         // ② 模式识别（对应 SourceRule.init：先前缀，后 evalMatcher / $N 覆盖）
-        let mode = detectMode(rule)
+        let mode = detectMode(rule, jsonContext: isJSONContext(input: input, content: content))
 
         // ③ ## 切分 + makeUpRule 回填（rule##replaceRegex##replacement[##first]）
         let parts = rule.components(separatedBy: "##")
@@ -329,7 +373,7 @@ final class RuleEngine {
     /// 2. evalMatcher 覆盖：含 @get:{ 或 {{}} 且模式非 Js/Regex、且 {{ 前段不含 ## → **强制 Regex**；
     /// 3. $N 分组引用 → Regex；
     /// 4. 其余：纯字面量 → 字面量；否则 → **CSS（默认模式）**。
-    private func detectMode(_ rule: String) -> RuleMode {
+    private func detectMode(_ rule: String, jsonContext: Bool = false) -> RuleMode {
         let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
@@ -344,6 +388,10 @@ final class RuleEngine {
         } else if lower.hasPrefix("@js:") || trimmed.hasPrefix("<js>") {
             mode = .js
         } else if trimmed.hasPrefix("$.") || trimmed.hasPrefix("$[") {
+            mode = .json
+        } else if jsonContext {
+            // legado SourceRule.init：`isJSON || $. || $[` → Json。
+            // 内容是 JSON 时，无前缀规则（`data.name`、`{$.id}`、裸字段名）一律按 JSONPath 求值
             mode = .json
         } else if trimmed.hasPrefix("/") {
             mode = .xpath
@@ -364,8 +412,10 @@ final class RuleEngine {
             }
         }
 
-        // ③ $N 分组引用 → Regex
-        if mode != .js && mode != .regex && containsGroupReference(trimmed) {
+        // ③ $N 分组引用 → Regex（legado splitRegex 只检查 `##` 之前的规则段；
+        //    `class.x@text##(\d+)##第$1章` 里 replacement 的 $1 不能把整条规则改判为 Regex 字面量）
+        let rulePart = trimmed.components(separatedBy: "##").first ?? trimmed
+        if mode != .js && mode != .regex && containsGroupReference(rulePart) {
             mode = .regex
         }
 
@@ -376,10 +426,27 @@ final class RuleEngine {
         return mode
     }
 
+    /// 当前求值上下文是否为 JSON（对应 legado AnalyzeRule.isJSON）：
+    /// per-element 的 JSON 成员（字典 / 数组）或文本内容形如 `{…}` / `[…]`；HTML 元素上下文恒为 false。
+    private func isJSONContext(input: Any?, content: String) -> Bool {
+        if input is Element { return false }
+        if input is [String: Any] { return true }
+        return Self.looksLikeJSON(content)
+    }
+
+    /// legado String.isJson：去空白后 `{…}` 或 `[…]`
+    static func looksLikeJSON(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = t.first, let last = t.last else { return false }
+        return (first == "{" && last == "}") || (first == "[" && last == "]")
+    }
+
     /// 首个 `@get:{` 或 `{{` 的位置
     private func firstTemplateStart(_ rule: String) -> String.Index? {
         var start: String.Index?
-        if let range = rule.range(of: "@get:\\{") {
+        // 注意是字面量查找：旧写法 "@get:\\{" 未带 .regularExpression，永远匹配不到，
+        // 导致独立的 `@get:{key}` 规则被当 CSS 选择器求值 → 空结果
+        if let range = rule.range(of: "@get:{") {
             start = range.lowerBound
         }
         if let range = rule.range(of: "{{"), start == nil || range.lowerBound < start! {
@@ -422,9 +489,8 @@ final class RuleEngine {
         if trimmed.hasPrefix("/") {
             return try applyXPath(trimmed, input: input, content: content)
         }
-        // @css: / @@ / 默认 CSS 统一走翻译层
-        let body = HtmlRuleEngine.stripCssPrefix(trimmed)
-        return try applyCss(body, input: input, content: content)
+        // @css: / @@ / 默认 CSS 统一走翻译层（前缀保留，由 evaluateFieldRule 区分 legado 纯 CSS 模式）
+        return try applyCss(trimmed, input: input, content: content)
     }
 
     private func applyCss(_ body: String, input: Any?, content: String) throws -> Any? {
@@ -463,7 +529,30 @@ final class RuleEngine {
         if path.lowercased().hasPrefix("@json:") {
             path = String(path.dropFirst(6))
         }
-        return JsonPath.evaluate(path, root: jsonRoot(input, content: content))
+        let root = jsonRoot(input, content: content)
+        // legado AnalyzeByJSonPath.getString：规则含 `{$.xxx}` 时按模板逐个回填
+        // （JSON 书源常写 `bookUrl: /book/{$.id}/` 这类拼接）
+        if path.contains("{$.") {
+            return Self.fillJsonTemplate(path) { inner in
+                self.stringValue(JsonPath.evaluate(inner, root: root))
+            }
+        }
+        return JsonPath.evaluate(path, root: root)
+    }
+
+    /// `{$.a}` 模板回填（花括号内为 JSONPath，可嵌套中括号）
+    static func fillJsonTemplate(_ template: String, resolve: (String) -> String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"\{(\$\.[^{}]+?)\}"#) else { return template }
+        let ns = template as NSString
+        var output = ""
+        var cursor = 0
+        for match in regex.matches(in: template, range: NSRange(location: 0, length: ns.length)) {
+            output += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            output += resolve(ns.substring(with: match.range(at: 1)))
+            cursor = match.range.location + match.range.length
+        }
+        output += ns.substring(from: cursor)
+        return output
     }
 
     private func jsonRoot(_ input: Any?, content: String) -> Any {
@@ -496,17 +585,26 @@ final class RuleEngine {
         let filledReplacement = try substituteTemplate(
             replacement, input: input, content: content, substituteGroups: false
         )
-        let groupCount = capturingGroupCount(pattern)
+        // 用 NSRegularExpression 自身统计捕获组（旧的手写计数多减了 1，`##(\d+)##$1` 的 $1 被转义成字面量）
+        let groupCount = (try? NSRegularExpression(pattern: pattern))?.numberOfCaptureGroups ?? capturingGroupCount(pattern)
         let template = safeReplacementTemplate(filledReplacement, groupCount: groupCount)
 
         func replace(_ text: String) -> String {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+            // legado replaceRegex：正则非法时按字面量替换（runCatching.onFailure 分支）
+            guard let regex = try? NSRegularExpression(pattern: pattern) else {
+                if firstOnly, let range = text.range(of: pattern) {
+                    return text.replacingCharacters(in: range, with: filledReplacement)
+                }
+                return text.replacingOccurrences(of: pattern, with: filledReplacement)
+            }
             let ns = text as NSString
             let range = NSRange(location: 0, length: ns.length)
-            if firstOnly, let match = regex.firstMatch(in: text, range: range) {
-                return regex.stringByReplacingMatches(
-                    in: text, options: [], range: match.range, withTemplate: template
-                )
+            if firstOnly {
+                // legado `###`：只返回「第一个匹配」替换后的文本；无匹配返回空串
+                // （常用于 `text##.*?(\d+)章.*##$1###` 这类「提取」写法，旧实现在全文中替换首个匹配，
+                // 会把匹配外的文字一并带出）
+                guard let match = regex.firstMatch(in: text, range: range) else { return "" }
+                return regex.replacementString(for: match, in: text, offset: 0, template: template)
             }
             return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
         }
@@ -539,7 +637,7 @@ final class RuleEngine {
                 count += 1
             }
         }
-        return max(count - 1, 0)
+        return count
     }
 
     /// 转义替换模板中非法的 $ 引用，避免 NSRegularExpression 抛 ObjC 异常
@@ -589,40 +687,6 @@ final class RuleEngine {
         }
         setupJSContext(context, content: jsContent ?? content, result: resultValue)
         return try evaluateJSInContext(context, js: js)
-        #else
-        throw RuleError.unsupportedMode("js")
-        #endif
-    }
-
-    /// searchUrl 的 JS 求值（AnalyzeUrl 场景）：额外绑定 key / page，
-    /// result 初值为剥离 JS 标记后的规则串（`<js>URL;result;</js>` 书源依赖）。
-    ///
-    /// 关键语义：legado 的 searchUrl JS 通常以「末尾赋值 `result=url;`」而非 `return`
-    /// 来产出最终 URL。若用 `(function(){ … })()` 包裹，函数体不会隐式返回末尾赋值，
-    /// 导致 result 永远为空 → 全源报「链接格式不正确」。因此此处**不包函数体**，
-    /// 直接在全局作用域求值，并优先读回 `result` 绑定（与 legado 一致）。
-    private func evalSearchUrlJS(_ js: String, keyword: String, page: Int, initialResult: String) throws -> Any? {
-        #if canImport(JavaScriptCore)
-        guard let context = jsContext else {
-            throw RuleError.unsupportedMode("js")
-        }
-        context.setObject(keyword, forKeyedSubscript: "key" as NSString)
-        context.setObject(NSNumber(value: page), forKeyedSubscript: "page" as NSString)
-        context.setObject(keyword, forKeyedSubscript: "searchKey" as NSString)
-        setupJSContext(context, content: "", result: initialResult)
-        let value = context.evaluateScript(Self.rewriteJavaIdioms(js))
-        if let exception = context.exception {
-            context.exception = nil
-            throw RuleError.jsError(exception.toString())
-        }
-        // 优先返回 `result` 绑定（legado AnalyzeUrl 语义）；否则退回脚本完成值
-        if let resultBinding = context.objectForKeyedSubscript("result"),
-           !resultBinding.isUndefined, !resultBinding.isNull,
-           let text = resultBinding.toString(), !text.isEmpty {
-            return text
-        }
-        guard let value, !value.isUndefined, !value.isNull else { return nil }
-        return value.toString() ?? ""
         #else
         throw RuleError.unsupportedMode("js")
         #endif
@@ -859,6 +923,12 @@ final class RuleEngine {
             }
             return String(describing: dictionary)
         case let number as NSNumber:
+            // JSON 布尔值按 legado（Jayway → Boolean.toString）输出 true / false
+            #if canImport(Darwin)
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue ? "true" : "false"
+            }
+            #endif
             return number.stringValue
         default:
             return String(describing: value)

@@ -55,8 +55,11 @@ enum BookListAnalyzer {
         //    JSON 响应下的裸字段名（如 `data`）须跳过 CSS 分支落到 ③ JSON 分支，
         //    否则被当 CSS 选择器去 JSON 文本里选 → 永远选空 → 0 命中。
         //    （v41 在 ③ 补的裸名修复因 ② 先拦截而从未触达，故此处补守卫）
-        if !LegadoCssTranslator.looksLikeNonCss(trimmed),
-           !(isJsonBody && Self.looksLikeJsonField(trimmed)) {
+        // legado SourceRule.init：内容为 JSON 时，无显式 HTML 前缀（@css: / @@ / @xpath:）的规则一律按 JSONPath，
+        // 包括 `data.list` 这类带点的路径（旧守卫只放行纯标识符，`data.list` 被当 CSS 选择器 → 0 命中）
+        let explicitHtml = lower.hasPrefix("@css:") || trimmed.hasPrefix("@@") || lower.hasPrefix("@xpath:")
+        let jsonByContent = isJsonBody && !explicitHtml && !trimmed.hasPrefix(":")
+        if !LegadoCssTranslator.looksLikeNonCss(trimmed), !jsonByContent {
             do {
                 let elements = try HtmlRuleEngine.shared.elements(trimmed, rootHTML: html)
                 if elements.isEmpty {
@@ -74,7 +77,7 @@ enum BookListAnalyzer {
         //    当响应体为 JSON 时，裸字段名应走 JSON 分支，而非被 looksLikeNonCss 误判为 CSS
         //    （把 `data` 当 CSS 标签选择器去 JSON 文本里选 → 永远选空 → 0 命中）。
         if lower.hasPrefix("@json:") || trimmed.hasPrefix("$.") || trimmed.hasPrefix("$[")
-           || (isJsonBody && Self.looksLikeJsonField(trimmed)) {
+           || jsonByContent {
             let jsonRule = Self.ensureJsonPath(trimmed)
             do {
                 let value = try engine.evaluate(jsonRule, content: html)
@@ -163,8 +166,7 @@ enum BookListAnalyzer {
     /// （legado 的 java.getElement 返回 Elements，iOS 桥返回 outerHtml 数组）。
     /// 响应体是否为 JSON（去空白后以 { 或 [ 开头；HTML 以 < 开头）
     private static func isJsonBody(_ html: String) -> Bool {
-        let t = html.trimmingCharacters(in: .whitespacesAndNewlines)
-        return t.hasPrefix("{") || t.hasPrefix("[")
+        RuleEngine.looksLikeJSON(html)
     }
 
     /// 是否为「裸 JSON 字段名 / JSONPath 简写」：纯标识符（可含下划线），

@@ -304,13 +304,18 @@ struct BookSource: Codable, Identifiable, Equatable {
             guard let list = ruleSearch?.bookList, !list.isEmpty else { return false }
             return true
         }
-        guard raw.contains("{{key}}") || raw.contains("searchKey") else { return false }
+        // 中途出现的 `<js>` / `@js:`（如 `https://x/s?q=<js>…</js>`）同样由 AnalyzeUrl 求值
+        let hasInlineJS = lower.contains("<js>") || lower.contains("@js:")
+        // 关键词占位：`{{key}}` / `searchKey`，或 `{{…key…}}` 形式的 JS 模板
+        // （如 `{{java.encodeURI(key)}}`、`{{key.replace(/ /g,'+')}}`——旧判定只认字面 {{key}}，这类源被整源跳过）
+        let hasKeyTemplate = raw.range(of: #"\{\{[^}]*\bkey\b[^}]*\}\}"#, options: .regularExpression) != nil
+        guard raw.contains("{{key}}") || raw.contains("searchKey") || hasKeyTemplate || hasInlineJS else { return false }
         // 地址部分（截掉 ,{"method":...} 选项后缀）。
-        // 相对地址（无 scheme，如 /search?kw={{key}}）由调用方拼接书源基准 URL，
-        // 此处只拒绝明显非法的地址（非相对路径、非绝对 URL）。
+        // 相对地址（无 scheme，如 /search?kw={{key}}、search.php?kw={{key}}）由 AnalyzeUrl 按书源地址绝对化，
+        // 此处只拒绝含空白换行的明显非法串（多行规则等）。
         let address = raw.components(separatedBy: ",{").first ?? raw
-        if URLSanitizer.sanitize(address) == nil,
-           !address.hasPrefix("/") {
+        if !hasInlineJS, URLSanitizer.sanitize(address) == nil,
+           address.contains("\n") || address.hasPrefix("{") {
             return false
         }
         guard let list = ruleSearch?.bookList, !list.isEmpty else { return false }

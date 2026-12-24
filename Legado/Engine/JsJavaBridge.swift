@@ -30,27 +30,53 @@ enum JsBridgeError: LocalizedError {
     func code() -> Int
     func raw() -> String
     func message() -> String
+    // jsoup Connection.Response 风格（java.get / java.post 返回值在 legado 中是 jsoup Response）
+    func statusCode() -> Int
+    func header(_ name: String) -> String
+    func cookies() -> [String: String]
+    func url() -> String
 }
 
 @objc final class JsResponse: NSObject, JsResponseExports {
     private let bodyText: String
     private let headerMap: [String: String]
-    private let statusCode: Int
+    private let statusCodeValue: Int
     private let statusMessage: String
 
-    init(body: String, headers: [String: String], code: Int, message: String = "") {
+    private let requestURL: String
+
+    init(body: String, headers: [String: String], code: Int, message: String = "", url: String = "") {
         bodyText = body
         headerMap = headers
-        statusCode = code
+        statusCodeValue = code
         statusMessage = message
+        requestURL = url
         super.init()
     }
 
     func body() -> String { bodyText }
     func headers() -> [String: String] { headerMap }
-    func code() -> Int { statusCode }
+    func code() -> Int { statusCodeValue }
     func raw() -> String { bodyText }
     func message() -> String { statusMessage }
+    func statusCode() -> Int { statusCodeValue }
+    func header(_ name: String) -> String {
+        headerMap.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value ?? ""
+    }
+    /// Set-Cookie → 名值字典
+    func cookies() -> [String: String] {
+        var result: [String: String] = [:]
+        let raw = header("Set-Cookie")
+        for part in raw.components(separatedBy: CharacterSet(charactersIn: ",;")) {
+            let pair = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard pair.count == 2 else { continue }
+            let lower = pair[0].lowercased()
+            if ["path", "domain", "expires", "max-age", "samesite"].contains(lower) { continue }
+            result[pair[0]] = pair[1]
+        }
+        return result
+    }
+    func url() -> String { requestURL }
 }
 
 // MARK: - 书源代理（source.*）
@@ -60,6 +86,11 @@ enum JsBridgeError: LocalizedError {
     func getVariable() -> String
     func setVariable(_ value: String)
     func getLoginInfoMap() -> [String: String]
+    /// legado BaseSource.put / get：书源级持久变量（`source.put('token', t)`）
+    func put(_ key: String, _ value: String) -> String
+    func get(_ key: String) -> String
+    func getLoginInfo() -> String
+    func getLoginHeader() -> String
     var bookSourceUrl: String { get }
     var bookSourceName: String { get }
     var bookSourceGroup: String { get }
@@ -89,6 +120,28 @@ enum JsBridgeError: LocalizedError {
     }
 
     func getLoginInfoMap() -> [String: String] { source.loginInfo ?? [:] }
+
+    func put(_ key: String, _ value: String) -> String {
+        SourceVariableStore.set(value, for: "v_\(source.bookSourceUrl)_\(key)")
+        return value
+    }
+
+    func get(_ key: String) -> String {
+        SourceVariableStore.get("v_\(source.bookSourceUrl)_\(key)") ?? ""
+    }
+
+    /// 登录信息（JSON 文本）
+    func getLoginInfo() -> String {
+        guard let info = source.loginInfo, !info.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: info),
+              let text = String(data: data, encoding: .utf8) else { return "" }
+        return text
+    }
+
+    /// 登录头（由 source.put('loginHeader', …) 或登录 JS 写入）
+    func getLoginHeader() -> String {
+        SourceVariableStore.get("loginHeader_\(source.bookSourceUrl)") ?? get("loginHeader")
+    }
 
     var bookSourceUrl: String { source.bookSourceUrl }
     var bookSourceName: String { source.bookSourceName }
@@ -146,10 +199,11 @@ private final class ResultBox<T> {
 /// - 其他：androidId / getCookie / setCookie / removeCookie / getVerificationCode / log
 @objc protocol JsJavaBridgeExports: JSExport {
     // 变量（单参 get 为变量读取）
-    func put(_ key: String, _ value: JSValue?)
+    func put(_ key: String, _ value: JSValue?) -> String
     func get(_ keyOrUrl: String, _ options: JSValue?) -> NSObject?
     // 网络
-    func ajax(_ url: String, _ headers: JSValue?) -> String
+    func ajax(_ url: JSValue?, _ headers: JSValue?) -> String
+    func ajaxAll(_ urls: JSValue?) -> [JsResponse]
     func connect(_ url: String, _ headers: JSValue?) -> JsResponse
     func post(_ url: String, _ body: JSValue?, _ headers: JSValue?) -> JsResponse
     // 规则
@@ -169,18 +223,18 @@ private final class ResultBox<T> {
     func webView(_ url: String, _ tag: String, _ javaScript: String) -> String
     // 编码
     func base64Encode(_ text: String) -> String
-    func base64Decode(_ text: String) -> String
+    func base64Decode(_ text: String, _ charset: JSValue?) -> String
     func hexEncode(_ text: String) -> String
     func hexDecode(_ text: String) -> String
     func hexDecodeToString(_ text: String) -> String
     func md5Encode(_ text: String) -> String
     func md5Encode16(_ text: String) -> String
-    func encodeURI(_ text: String) -> String
-    func decodeURI(_ text: String) -> String
+    func encodeURI(_ text: String, _ enc: JSValue?) -> String
+    func decodeURI(_ text: String, _ enc: JSValue?) -> String
     func timeFormat(_ timestamp: JSValue?) -> String
     // 其他
     func androidId() -> String
-    func getCookie(_ url: String) -> String
+    func getCookie(_ url: String, _ key: JSValue?) -> String
     func setCookie(_ url: String, _ cookie: String)
     func removeCookie(_ url: String)
     func getVerificationCode(_ hint: String) -> String
@@ -188,7 +242,7 @@ private final class ResultBox<T> {
     func getSource() -> JsSource?
 }
 
-@objc final class JsJavaBridge: NSObject, JsJavaBridgeExports {
+@objc final class JsJavaBridge: NSObject, JsJavaBridgeExports, JsJavaBridgeExtraExports {
 
     // MARK: - 上下文
 
@@ -272,7 +326,8 @@ private final class ResultBox<T> {
     private func performSyncRequest(urlString: String,
                                     method: String,
                                     body: Data?,
-                                    headers: [String: String]) throws -> (String, [String: String], Int) {
+                                    headers: [String: String],
+                                    charset: String? = nil) throws -> (String, [String: String], Int) {
         guard let url = URLSanitizer.sanitize(urlString) ?? URL(string: urlString) else {
             throw JsBridgeError.invalidURL
         }
@@ -286,7 +341,8 @@ private final class ResultBox<T> {
                 from: url, headers: headers
             )
         }
-        let text = (try? NetworkService.decodeText(data, charset: response.textEncodingName)) ?? ""
+        // 选项 charset 优先（legado AnalyzeUrl charset 同时作用于响应解码）
+        let text = (try? NetworkService.decodeText(data, charset: charset ?? response.textEncodingName)) ?? ""
         var headerMap: [String: String] = [:]
         for (key, value) in response.allHeaderFields {
             if let key = key as? String {
@@ -351,8 +407,11 @@ private final class ResultBox<T> {
 
     // MARK: - 变量
 
-    func put(_ key: String, _ value: JSValue?) {
-        engine?.put(key, value?.toString() ?? "")
+    /// legado java.put 返回写入的值（书源常写 `var a = java.put('k', v)`）
+    func put(_ key: String, _ value: JSValue?) -> String {
+        let text = value.map { ($0.isUndefined || $0.isNull) ? "" : ($0.toString() ?? "") } ?? ""
+        engine?.put(key, text)
+        return text
     }
 
     /// 单参 = 变量读取（legado java.get(key)）；带 options 或 URL 形态 = 网络 GET
@@ -376,21 +435,59 @@ private final class ResultBox<T> {
 
     // MARK: - 网络
 
-    func ajax(_ url: String, _ headers: JSValue?) -> String {
-        let parsed = parseOptions(headers)
-        do {
-            let (text, _, _) = try performSyncRequest(
-                urlString: url, method: parsed.method ?? "GET", body: nil, headers: parsed.headers
-            )
-            return text
-        } catch {
-            raise(error.localizedDescription)
-            return ""
+    /// legado java.ajax(url)：url 可带 `,{"method":…,"body":…,"headers":…,"charset":…}` 选项（走 AnalyzeUrl），
+    /// 也可是数组（取首项）。失败时与 legado 一致**不抛异常**，返回错误信息文本。
+    func ajax(_ url: JSValue?, _ headers: JSValue?) -> String {
+        let rule: String
+        if let url, url.isArray, let first = url.atIndex(0), !first.isUndefined {
+            rule = first.toString() ?? ""
+        } else {
+            rule = url?.toString() ?? ""
         }
+        let extra = parseOptions(headers).headers
+        do {
+            return try analyzedRequest(rule, extraHeaders: extra).body()
+        } catch {
+            print("[rule-js] ajax 失败 \(rule): \(error.localizedDescription)")
+            return error.localizedDescription
+        }
+    }
+
+    /// legado java.ajaxAll(urls)：顺序请求（JS 同步语义），返回响应对象数组
+    func ajaxAll(_ urls: JSValue?) -> [JsResponse] {
+        guard let urls, !urls.isUndefined, !urls.isNull else { return [] }
+        let list = (urls.toArray() ?? []).map { "\($0)" }
+        return list.map { rule in
+            (try? analyzedRequest(rule, extraHeaders: [:])) ?? JsResponse(body: "", headers: [:], code: 0, url: rule)
+        }
+    }
+
+    /// 按 legado AnalyzeUrl 解析地址规则（相对地址 / 选项 / charset）并同步请求。
+    /// 不在此处求值 JS（避免在同一 JSContext 内重入改写 result 等全局绑定）。
+    private func analyzedRequest(_ rule: String, extraHeaders: [String: String]) throws -> JsResponse {
+        let base = baseUrl.isEmpty ? (source?.bookSourceUrl ?? "") : baseUrl
+        var headers = AnalyzeUrl.sourceHeaders(source?.header, engine: nil)
+        for (key, value) in extraHeaders { headers[key] = value }
+        let analyzed = try AnalyzeUrl.analyze(rule, key: nil, page: nil, baseUrl: base, headers: headers, engine: nil)
+        let (text, headerMap, code) = try performSyncRequest(
+            urlString: analyzed.url.absoluteString, method: analyzed.method,
+            body: analyzed.method == "POST" ? (analyzed.body ?? Data()) : nil,
+            headers: analyzed.headers, charset: analyzed.charset
+        )
+        return JsResponse(body: text, headers: headerMap, code: code, url: analyzed.url.absoluteString)
     }
 
     func connect(_ url: String, _ headers: JSValue?) -> JsResponse {
         let parsed = parseOptions(headers)
+        // legado java.connect 同样走 AnalyzeUrl：带 `,{选项}` 时按选项发请求
+        if url.range(of: #",\s*\{"#, options: .regularExpression) != nil {
+            do {
+                return try analyzedRequest(url, extraHeaders: parsed.headers)
+            } catch {
+                raise(error.localizedDescription)
+                return JsResponse(body: "", headers: [:], code: 0, url: url)
+            }
+        }
         do {
             let (text, headerMap, code) = try performSyncRequest(
                 urlString: url, method: parsed.method ?? "GET", body: nil, headers: parsed.headers
@@ -541,8 +638,14 @@ private final class ResultBox<T> {
         Data(text.utf8).base64EncodedString()
     }
 
-    func base64Decode(_ text: String) -> String {
-        guard let data = Data(base64Encoded: text) else { return "" }
+    /// legado base64Decode(str, charset) / base64Decode(str, flags)：第二参为字符串时按该字符集解码；
+    /// 宽松解码（补 `=`、URL-safe 字母表、忽略换行）——旧实现遇到无填充的 Base64 直接返回空
+    func base64Decode(_ text: String, _ charset: JSValue?) -> String {
+        guard let bytes = LegadoCrypto.base64Decode(text) else { return "" }
+        let data = Data(bytes)
+        if let charset, charset.isString, let name = charset.toString(), !name.isEmpty {
+            return LegadoCrypto.string(bytes, charset: name)
+        }
         if let value = String(data: data, encoding: .utf8) { return value }
         let gb = CFStringConvertEncodingToNSStringEncoding(
             CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
@@ -588,12 +691,32 @@ private final class ResultBox<T> {
         return String(full[full.index(full.startIndex, offsetBy: 8)..<full.index(full.startIndex, offsetBy: 24)])
     }
 
-    func encodeURI(_ text: String) -> String {
-        text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
+    /// legado encodeURI(str, enc = "UTF-8") 实为 Java `URLEncoder.encode`：
+    /// 除 `A-Za-z0-9.-*_` 外全部编码、空格 → `+`；enc 为 gbk 时按 GBK 字节编码（GBK 站点搜索必需）。
+    /// 旧实现用 urlQueryAllowed，保留 `& = / ? +` 等字符，拼进查询串后参数被截断。
+    func encodeURI(_ text: String, _ enc: JSValue?) -> String {
+        let charset = JsBytes.optionalString(enc)
+        return AnalyzeUrl.urlEncode(text, encoding: LegadoCrypto.encoding(charset))
     }
 
-    func decodeURI(_ text: String) -> String {
-        text.removingPercentEncoding ?? text
+    /// Java URLDecoder.decode：`+` → 空格，%XX 按字符集解码
+    func decodeURI(_ text: String, _ enc: JSValue?) -> String {
+        let charset = JsBytes.optionalString(enc)
+        let replaced = text.replacingOccurrences(of: "+", with: " ")
+        var bytes: [UInt8] = []
+        let chars = Array(replaced.utf8)
+        var index = 0
+        while index < chars.count {
+            if chars[index] == UInt8(ascii: "%"), index + 2 < chars.count,
+               let byte = UInt8(String(decoding: chars[(index + 1)...(index + 2)], as: UTF8.self), radix: 16) {
+                bytes.append(byte)
+                index += 3
+            } else {
+                bytes.append(chars[index])
+                index += 1
+            }
+        }
+        return LegadoCrypto.string(bytes, charset: charset)
     }
 
     /// 时间戳格式化（秒 / 毫秒自动识别）
@@ -617,8 +740,19 @@ private final class ResultBox<T> {
         return generated
     }
 
-    func getCookie(_ url: String) -> String {
-        CookieStore.shared.getCookie(url)
+    /// legado getCookie(tag, key?)：带 key 时只取该 Cookie 的值
+    func getCookie(_ url: String, _ key: JSValue?) -> String {
+        let all = CookieStore.shared.getCookie(url)
+        guard let name = JsBytes.optionalString(key), !name.isEmpty else { return all }
+        return JsJavaBridge.cookieValue(all, name: name)
+    }
+
+    static func cookieValue(_ cookie: String, name: String) -> String {
+        for part in cookie.components(separatedBy: ";") {
+            let pair = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if pair.count == 2, pair[0] == name { return pair[1] }
+        }
+        return ""
     }
 
     func setCookie(_ url: String, _ cookie: String) {
@@ -642,4 +776,222 @@ private final class ResultBox<T> {
     func getSource() -> JsSource? {
         sourceProxy
     }
+}
+
+// MARK: - java.* 扩展（2026-12，对齐 legado JsExtensions / JsEncodeUtils 常用子集）
+
+/// 书源 JS 高频使用、此前缺失的 java.* 方法（参考小浣熊阅读 JavaScriptRuleEvaluator 的兼容层）：
+/// - 加解密：createSymmetricCrypto / aes* / des* / tripleDES*（hutool SymmetricCrypto 语义）
+/// - 摘要：digestHex / digestBase64Str / HMacHex / HMacBase64
+/// - 字节：strToBytes / bytesToStr / base64DecodeToByteArray / hexDecodeToByteArray / hexEncodeToString
+/// - 其他：t2s / s2t / randomUUID / timeFormatUTC / toURL / htmlFormat / getWebViewUA / deviceID / utf8ToGbk
+@objc protocol JsJavaBridgeExtraExports: JSExport {
+    func createSymmetricCrypto(_ transformation: String, _ key: JSValue?, _ iv: JSValue?) -> JsSymmetricCrypto
+    func aesDecodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String
+    func aesBase64DecodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String
+    func aesDecodeToByteArray(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> [NSNumber]
+    func aesBase64DecodeToByteArray(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> [NSNumber]
+    func aesEncodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String
+    func aesEncodeToBase64String(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String
+    func desDecodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String
+    func desBase64DecodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String
+    func desEncodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String
+    func desEncodeToBase64String(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String
+    func tripleDESDecodeStr(_ data: String, _ key: String, _ mode: String, _ padding: String, _ iv: JSValue?) -> String
+    func tripleDESDecodeArgsBase64Str(_ data: String, _ key: String, _ mode: String, _ padding: String, _ iv: JSValue?) -> String
+    func tripleDESEncodeBase64Str(_ data: String, _ key: String, _ mode: String, _ padding: String, _ iv: JSValue?) -> String
+    func tripleDESEncodeArgsBase64Str(_ data: String, _ key: String, _ mode: String, _ padding: String, _ iv: JSValue?) -> String
+    func digestHex(_ data: String, _ algorithm: String) -> String
+    func digestBase64Str(_ data: String, _ algorithm: String) -> String
+    func HMacHex(_ data: String, _ algorithm: String, _ key: String) -> String
+    func HMacBase64(_ data: String, _ algorithm: String, _ key: String) -> String
+    func strToBytes(_ text: String, _ charset: JSValue?) -> [NSNumber]
+    func bytesToStr(_ bytes: JSValue?, _ charset: JSValue?) -> String
+    func base64DecodeToByteArray(_ text: String) -> [NSNumber]
+    func hexDecodeToByteArray(_ text: String) -> [NSNumber]
+    func hexEncodeToString(_ text: String) -> String
+    func t2s(_ text: String) -> String
+    func s2t(_ text: String) -> String
+    func randomUUID() -> String
+    func timeFormatUTC(_ time: JSValue?, _ format: String, _ sh: JSValue?) -> String
+    func toURL(_ url: String, _ base: JSValue?) -> JsURL
+    func htmlFormat(_ text: String) -> String
+    func getWebViewUA() -> String
+    func deviceID() -> String
+    func utf8ToGbk(_ text: String) -> String
+}
+
+extension JsJavaBridge {
+
+    // MARK: 对称加解密
+
+    /// 解密文本密文（Hex / Base64 自动识别，hutool decryptStr 语义）
+    private func decryptBytes(_ data: String, key: [UInt8], transformation: String, iv: JSValue?) -> [UInt8]? {
+        guard let input = LegadoCrypto.decodeHexOrBase64(data) else { return nil }
+        return LegadoCrypto.crypt(encrypt: false, data: input, key: key, iv: JsBytes.from(iv), transformation: transformation)
+    }
+
+    private func encryptBytes(_ data: String, key: [UInt8], transformation: String, iv: JSValue?) -> [UInt8]? {
+        LegadoCrypto.crypt(encrypt: true, data: Array(data.utf8), key: key, iv: JsBytes.from(iv), transformation: transformation)
+    }
+
+    /// key / iv 可为字符串（UTF-8 字节）或字节数组（legado 两种重载）
+    func createSymmetricCrypto(_ transformation: String, _ key: JSValue?, _ iv: JSValue?) -> JsSymmetricCrypto {
+        JsSymmetricCrypto(transformation: transformation, key: JsBytes.from(key) ?? [], iv: JsBytes.from(iv))
+    }
+
+    func aesDecodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String {
+        decryptBytes(data, key: Array(key.utf8), transformation: transformation, iv: iv).map { LegadoCrypto.string($0) } ?? ""
+    }
+
+    func aesBase64DecodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String {
+        aesDecodeToString(data, key, transformation, iv)
+    }
+
+    func aesDecodeToByteArray(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> [NSNumber] {
+        JsBytes.toJS(decryptBytes(data, key: Array(key.utf8), transformation: transformation, iv: iv) ?? [])
+    }
+
+    func aesBase64DecodeToByteArray(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> [NSNumber] {
+        aesDecodeToByteArray(data, key, transformation, iv)
+    }
+
+    /// legado：`encrypt(data).let { String(it) }`
+    func aesEncodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String {
+        encryptBytes(data, key: Array(key.utf8), transformation: transformation, iv: iv).map { LegadoCrypto.string($0) } ?? ""
+    }
+
+    func aesEncodeToBase64String(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String {
+        encryptBytes(data, key: Array(key.utf8), transformation: transformation, iv: iv).map { Data($0).base64EncodedString() } ?? ""
+    }
+
+    func desDecodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String {
+        aesDecodeToString(data, key, transformation, iv)
+    }
+
+    func desBase64DecodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String {
+        aesDecodeToString(data, key, transformation, iv)
+    }
+
+    func desEncodeToString(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String {
+        aesEncodeToString(data, key, transformation, iv)
+    }
+
+    func desEncodeToBase64String(_ data: String, _ key: String, _ transformation: String, _ iv: JSValue?) -> String {
+        aesEncodeToBase64String(data, key, transformation, iv)
+    }
+
+    func tripleDESDecodeStr(_ data: String, _ key: String, _ mode: String, _ padding: String, _ iv: JSValue?) -> String {
+        decryptBytes(data, key: Array(key.utf8), transformation: "DESede/\(mode)/\(padding)", iv: iv)
+            .map { LegadoCrypto.string($0) } ?? ""
+    }
+
+    /// key 为 Base64 编码（legado `Base64.decode(key)`）
+    func tripleDESDecodeArgsBase64Str(_ data: String, _ key: String, _ mode: String, _ padding: String, _ iv: JSValue?) -> String {
+        decryptBytes(data, key: LegadoCrypto.base64Decode(key) ?? [], transformation: "DESede/\(mode)/\(padding)", iv: iv)
+            .map { LegadoCrypto.string($0) } ?? ""
+    }
+
+    func tripleDESEncodeBase64Str(_ data: String, _ key: String, _ mode: String, _ padding: String, _ iv: JSValue?) -> String {
+        encryptBytes(data, key: Array(key.utf8), transformation: "DESede/\(mode)/\(padding)", iv: iv)
+            .map { Data($0).base64EncodedString() } ?? ""
+    }
+
+    func tripleDESEncodeArgsBase64Str(_ data: String, _ key: String, _ mode: String, _ padding: String, _ iv: JSValue?) -> String {
+        encryptBytes(data, key: LegadoCrypto.base64Decode(key) ?? [], transformation: "DESede/\(mode)/\(padding)", iv: iv)
+            .map { Data($0).base64EncodedString() } ?? ""
+    }
+
+    // MARK: 摘要
+
+    func digestHex(_ data: String, _ algorithm: String) -> String {
+        LegadoCrypto.hex(LegadoCrypto.digest(Array(data.utf8), algorithm: algorithm))
+    }
+
+    func digestBase64Str(_ data: String, _ algorithm: String) -> String {
+        Data(LegadoCrypto.digest(Array(data.utf8), algorithm: algorithm)).base64EncodedString()
+    }
+
+    func HMacHex(_ data: String, _ algorithm: String, _ key: String) -> String {
+        LegadoCrypto.hex(LegadoCrypto.hmac(Array(data.utf8), algorithm: algorithm, key: Array(key.utf8)))
+    }
+
+    func HMacBase64(_ data: String, _ algorithm: String, _ key: String) -> String {
+        Data(LegadoCrypto.hmac(Array(data.utf8), algorithm: algorithm, key: Array(key.utf8))).base64EncodedString()
+    }
+
+    // MARK: 字节
+
+    func strToBytes(_ text: String, _ charset: JSValue?) -> [NSNumber] {
+        JsBytes.toJS(LegadoCrypto.bytes(text, charset: JsBytes.optionalString(charset)))
+    }
+
+    func bytesToStr(_ bytes: JSValue?, _ charset: JSValue?) -> String {
+        LegadoCrypto.string(JsBytes.from(bytes) ?? [], charset: JsBytes.optionalString(charset))
+    }
+
+    func base64DecodeToByteArray(_ text: String) -> [NSNumber] {
+        JsBytes.toJS(LegadoCrypto.base64Decode(text) ?? [])
+    }
+
+    func hexDecodeToByteArray(_ text: String) -> [NSNumber] {
+        JsBytes.toJS(LegadoCrypto.hexDecode(text) ?? [])
+    }
+
+    func hexEncodeToString(_ text: String) -> String {
+        LegadoCrypto.hex(Array(text.utf8))
+    }
+
+    // MARK: 繁简 / 杂项
+
+    /// 繁体 → 简体（ICU Hant-Hans 转写）
+    func t2s(_ text: String) -> String {
+        text.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? text
+    }
+
+    /// 简体 → 繁体
+    func s2t(_ text: String) -> String {
+        text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
+    }
+
+    func randomUUID() -> String {
+        UUID().uuidString.lowercased()
+    }
+
+    /// legado timeFormatUTC(time, format, sh)：按 UTC+sh 时区、Java SimpleDateFormat 格式输出
+    func timeFormatUTC(_ time: JSValue?, _ format: String, _ sh: JSValue?) -> String {
+        guard let value = time?.toDouble(), value.isFinite else { return "" }
+        let interval = value > 1e11 ? value / 1000 : value
+        let hours = sh.flatMap { ($0.isUndefined || $0.isNull) ? nil : $0.toDouble() } ?? 0
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: Int(hours * 3600)) ?? TimeZone(identifier: "UTC")
+        formatter.dateFormat = format.isEmpty ? "yyyy-MM-dd HH:mm:ss" : format
+        return formatter.string(from: Date(timeIntervalSince1970: interval))
+    }
+
+    /// legado java.toURL(url, baseUrl?)：返回 host / origin / pathname / searchParams 等字段
+    func toURL(_ url: String, _ base: JSValue?) -> JsURL {
+        JsURL(url, base: JsBytes.optionalString(base) ?? (baseUrl.isEmpty ? source?.bookSourceUrl : baseUrl))
+    }
+
+    /// legado htmlFormat：块标签换行、去标签、解码常见实体、逐行去空白
+    func htmlFormat(_ text: String) -> String {
+        var s = HtmlRuleEngine.stripScriptAndStyle(text)
+        s = s.replacingOccurrences(of: #"(?i)<br\s*/?>|</(p|div|h[1-6]|li|tr|dd|dt)>"#, with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        let entities = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#39;": "'", "&apos;": "'"]
+        for (key, value) in entities { s = s.replacingOccurrences(of: key, with: value) }
+        return s.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\u{3000}"))) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    func getWebViewUA() -> String { NetworkService.iPhoneUA }
+
+    func deviceID() -> String { androidId() }
+
+    /// Swift 字符串无字节层「编码」概念，原样返回（legado 用于修正 GBK 站点乱码的场景已由解码层处理）
+    func utf8ToGbk(_ text: String) -> String { text }
 }
