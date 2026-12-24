@@ -17,6 +17,10 @@ final class SpeechController: NSObject, ObservableObject {
     @Published private(set) var chapterIndex = 0
     @Published private(set) var paragraphIndex = 0
     @Published private(set) var paragraphs: [String] = []
+    /// 各段在章节正文中的起始位置（UTF-16 偏移，与分页 NSRange 同坐标）；注入的标题段为 0
+    private(set) var paragraphOffsets: [Int] = []
+    /// paragraphs[0] 是否为额外注入的章节标题（正文本身不含）
+    @Published private(set) var titleInjected = false
     @Published private(set) var sleepRemaining: TimeInterval?
 
     // MARK: 设置
@@ -53,6 +57,8 @@ final class SpeechController: NSObject, ObservableObject {
     }
 
     var currentParagraph: String { paragraphs[safe: paragraphIndex] ?? "" }
+    /// 当前段在章节正文中的 UTF-16 偏移（阅读器跟页用）
+    var currentOffset: Int { paragraphOffsets[safe: paragraphIndex] ?? 0 }
 
     override init() {
         let savedRate = UserDefaults.standard.double(forKey: Keys.rate)
@@ -184,6 +190,8 @@ final class SpeechController: NSObject, ObservableObject {
         chapterIndex = index
         paragraphIndex = paragraph
         paragraphs = []
+        paragraphOffsets = []
+        titleInjected = false
         isLoading = true
         onChapterChange(index)
         let token = utteranceToken
@@ -191,7 +199,8 @@ final class SpeechController: NSObject, ObservableObject {
             let text = await textProvider(index)
             guard token == utteranceToken, isActive else { return }
             isLoading = false
-            let parts = Self.splitParagraphs(text)
+            let split = Self.splitParagraphsWithOffsets(text)
+            let parts = split.map { $0.text }
             // 空章节 / 抓取失败：跳到下一章，避免卡住
             if parts.isEmpty || text.hasPrefix("加载失败") {
                 if index + 1 < chapterCount {
@@ -202,7 +211,11 @@ final class SpeechController: NSObject, ObservableObject {
                 return
             }
             let title = chapterTitle(index).trimmingCharacters(in: .whitespacesAndNewlines)
-            paragraphs = title.isEmpty || parts.first == title ? parts : [title] + parts
+            let inject = !(title.isEmpty || parts.first == title)
+            titleInjected = inject
+            let offsets = split.map({ $0.offset })
+            paragraphOffsets = inject ? [0] + offsets : offsets
+            paragraphs = inject ? [title] + parts : parts
             paragraphIndex = min(paragraph, paragraphs.count - 1)
             speakCurrent()
         }
@@ -241,13 +254,23 @@ final class SpeechController: NSObject, ObservableObject {
         nextParagraph()
     }
 
-    static func splitParagraphs(_ text: String) -> [String] {
-        text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\u{3000}")) }
-            .filter { line in
-                // 纯标点 / 空白段不朗读
-                line.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+    /// 按行切段并记录每段起始 UTF-16 偏移；纯标点 / 空白段不朗读
+    static func splitParagraphsWithOffsets(_ text: String) -> [(text: String, offset: Int)] {
+        let ns = text as NSString
+        var result: [(text: String, offset: Int)] = []
+        let trimSet = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\u{3000}"))
+        ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: .byLines) { sub, range, _, _ in
+            guard let sub else { return }
+            let line = sub.trimmingCharacters(in: trimSet)
+            guard line.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else { return }
+            // 跳过行首缩进，偏移落在正文第一个字上
+            var lead = 0
+            for scalar in sub.unicodeScalars {
+                if trimSet.contains(scalar) { lead += String(scalar).utf16.count } else { break }
             }
+            result.append((line, range.location + lead))
+        }
+        return result
     }
 
     private func configureAudioSession() {
