@@ -65,13 +65,17 @@ private struct ScrollGeometryTriggerModifier: ViewModifier {
 }
 
 struct ReaderChapter: Identifiable {
-    let id = UUID()
+    var id = UUID()
     let title: String
     var text: String?      // 本地章节正文（网络章节为 nil，按需抓取）
-    var url: String?       // 网络章节 URL
+    var url: String?       // 网络章节地址规则（已绝对化，保留 legado `,{选项}`）
     var isVolume: Bool = false  // 是否为卷标题（ruleToc.isVolume）
     var image: UIImage? = nil      // 扫描版 PDF 页渲染图（无文本页用图片展示）
     var isImagePage: Bool = false  // 是否需以图片展示（扫描 / 矢量页，page.string 为空）
+    /// 备选章节地址（403 / 404 时依次重试）
+    var altUrls: [String] = []
+    /// 滚动模式段：加载失败原因（非 nil 时显示错误与「重试」，不当正文）
+    var loadError: String? = nil
 }
 
 /// 数组安全下标：切章 / 异步回调里索引可能越界，避免崩溃
@@ -149,6 +153,13 @@ struct BookReaderView: View {
     /// 网络章正文缓存（chapterIndex → text）。分页与页面渲染以此为准；
     /// 本地章正文仍走 chapters[].text。文本到达后写入，驱动 PagedReaderView 重排定位。
     @State private var chapterTexts: [Int: String] = [:]
+    /// 网络章加载失败原因（chapterIndex → 错误）。失败不写 chapterTexts / chapters[].text，
+    /// 分页模式显示「重试」占位页，滚动模式显示「重试」段（审计 #8）。
+    @State private var chapterErrors: [Int: String] = [:]
+    /// 滚动模式正在重试的章节
+    @State private var retryingChapters: Set<Int> = []
+    /// 当前书的后台章节加载器：一本书一个 RuleEngine / JSContext（审计 #1 / #19）
+    @State private var loader: ChapterLoader? = nil
     /// 沉浸模式下的控制层显隐（单击中央切换）。注意：这是运行时状态，非持久化设置。
     @State private var immersiveChromeVisible = false
     /// 排版重排令牌：任一阅读设置变化时自增，驱动 PagedReaderView 强制重排
@@ -370,12 +381,14 @@ struct BookReaderView: View {
                 settings: settings,
                 chapters: chapters,
                 texts: chapterTexts,
+                failures: chapterErrors,
                 selection: $currentIndex,
                 paginator: paginator,
                 // 进入分页模式时 makeUIViewController 可能早于 onChange 执行，
                 // 故把页 offset 读取内联兜底（restorePageOffset 为 nil 时从存储实时查）
                 initialPageOffset: restorePageOffset ?? PagePositionStore.shared.offset(bookId: book.id, chapter: currentIndex),
                 onNeedsText: { idx in await ensureChapterText(idx) },
+                onRetry: { idx in retryPagedChapter(idx) },
                 onPageChange: { chapterIdx, pageIdx, offset in
                     handlePagedPageChange(chapterIdx, pageIdx, offset)
                 },
@@ -434,6 +447,24 @@ struct BookReaderView: View {
                             }
                             if segment.isImagePage {
                                 pageImageView(chapterIndex: chapterIndex)
+                            } else if let loadError = segment.loadError {
+                                // 加载失败：显示原因与重试，不把错误当正文（审计 #8）
+                                VStack(spacing: 12) {
+                                    Text("本章加载失败")
+                                        .font(.headline)
+                                        .foregroundStyle(settings.effectiveForeground)
+                                    Text(loadError)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                    if retryingChapters.contains(chapterIndex) {
+                                        ProgressView()
+                                    } else {
+                                        Button("重试") { retrySegment(chapterIndex) }
+                                            .buttonStyle(.borderedProminent)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 200)
                             } else if tts.isActive, tts.chapterIndex == chapterIndex, !tts.paragraphs.isEmpty {
                                 // 听书中：按段渲染，高亮正在朗读的段落，便于自动滚动跟读
                                 ttsParagraphsView
@@ -541,7 +572,8 @@ struct BookReaderView: View {
         // 预取相邻两章正文（缓存命中即跳过，仅在缺失时抓取）
         for j in [chapterIdx - 1, chapterIdx + 1] where chapters.indices.contains(j) {
             let ch = chapters[j]
-            if ch.text == nil, !ch.isImagePage, chapterTexts[j] == nil {
+            // 已失败的相邻章不自动反复重试（等用户在占位页点「重试」）
+            if ch.text == nil, !ch.isImagePage, chapterTexts[j] == nil, chapterErrors[j] == nil {
                 Task { _ = await ensureChapterText(j) }
             }
         }
@@ -558,7 +590,8 @@ struct BookReaderView: View {
             return text
         }
         guard chapter.isImagePage == false else { return "" }
-        let text = await fetchContentText(for: globalIndex)
+        // 失败返回空串（不缓存）；听书 textProvider 遇空串会跳到下一章，行为与旧版一致
+        let text = await fetchContentText(for: globalIndex) ?? ""
         if !text.isEmpty { chapterTexts[globalIndex] = text }
         return text
     }
@@ -788,6 +821,20 @@ struct BookReaderView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                if let downloadMessage {
+                    Section {
+                        Text(downloadMessage)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        if downloadURL != nil {
+                            Button("分享已下载的章节") {
+                                showDownload = false
+                                showDownloadShare = true
+                            }
+                        }
+                    }
+                }
+
                 if isDownloading {
                     Section {
                         HStack {
@@ -817,6 +864,7 @@ struct BookReaderView: View {
                 }
             }
             .onAppear {
+                if !isDownloading { downloadMessage = nil }
                 dlStart = 0
                 dlEnd = max(chapters.count - 1, 0)
                 dlAll = true
@@ -829,23 +877,32 @@ struct BookReaderView: View {
         guard chapters.indices.contains(start), chapters.indices.contains(end), start <= end else { return }
         isDownloading = true
         downloadProgress = (0, end - start + 1)
-        Task {
+        downloadMessage = nil
+        Task { @MainActor in
             var collected: [ReaderChapter] = []
+            var failed: [String] = []
             for i in start...end {
+                guard chapters.indices.contains(i) else { break }
                 let ch = chapters[i]
                 let text = await ensureChapterText(i)
-                await MainActor.run {
+                // 加载失败的章节不把错误写进 TXT（审计 #8），只记下章名
+                if chapterErrors[i] != nil && text.isEmpty {
+                    failed.append(ch.title)
+                } else {
                     collected.append(ReaderChapter(title: ch.title, text: text, url: ch.url, isImagePage: ch.isImagePage))
-                    downloadProgress.done += 1
                 }
+                downloadProgress.done += 1
             }
             let text = BookExporter.compose(title: book.displayTitle, author: book.author, chapters: collected)
             let tmp = BookExporter.writeTxtFile(named: book.title, text: text)
-            await MainActor.run {
-                downloadURL = tmp
-                isDownloading = false
+            downloadURL = tmp
+            isDownloading = false
+            if failed.isEmpty {
                 showDownload = false
                 showDownloadShare = true
+            } else {
+                let sample = failed.prefix(5).joined(separator: "、")
+                downloadMessage = "\(failed.count) 章加载失败、未写入 TXT：\(sample)\(failed.count > 5 ? " 等" : "")。可稍后重新下载。"
             }
         }
     }
@@ -886,15 +943,13 @@ struct BookReaderView: View {
             // 网络章节：先清空旧正文，按需抓取
             segments = []
             isLoadingMore = true
-            Task {
+            Task { @MainActor in
                 let text = await fetchContentText(for: index)
-                await MainActor.run {
-                    // 期间用户可能已切到其他章，丢弃过期结果
-                    if currentIndex == index, lastLoadedIndex == index {
-                        segments = [ReaderChapter(title: chapter.title, text: text, url: chapter.url)]
-                    }
-                    isLoadingMore = false
+                // 期间用户可能已切到其他章，丢弃过期结果
+                if currentIndex == index, lastLoadedIndex == index {
+                    segments = [segment(for: chapter, index: index, text: text)]
                 }
+                isLoadingMore = false
             }
         }
         scrollToTopTrigger += 1
@@ -968,15 +1023,14 @@ struct BookReaderView: View {
             appendSegment(chapter: chapter, text: text, advanceProgress: advanceProgress)
             isLoadingMore = false
         } else {
-            Task {
+            Task { @MainActor in
                 let text = await fetchContentText(for: next)
-                await MainActor.run {
-                    // 期间用户可能已切章（segments 被重置），按首尾索引校验
-                    if lastLoadedIndex == next - 1 {
-                        appendSegment(chapter: chapter, text: text, advanceProgress: advanceProgress)
-                    }
-                    isLoadingMore = false
+                // 期间用户可能已切章（segments 被重置），按首尾索引校验
+                if lastLoadedIndex == next - 1 {
+                    appendSegment(chapter: chapter, text: text, advanceProgress: advanceProgress,
+                                  loadError: text == nil ? (chapterErrors[next] ?? "加载失败") : nil)
                 }
+                isLoadingMore = false
             }
         }
     }
@@ -998,20 +1052,21 @@ struct BookReaderView: View {
             finishPrepend(chapter: chapter, text: text, proxy: proxy)
             isLoadingMore = false
         } else {
-            Task {
+            Task { @MainActor in
                 let text = await fetchContentText(for: prev)
-                await MainActor.run {
-                    if firstLoadedIndex == prev + 1 {
-                        finishPrepend(chapter: chapter, text: text, proxy: proxy)
-                    }
-                    isLoadingMore = false
+                if firstLoadedIndex == prev + 1 {
+                    finishPrepend(chapter: chapter, text: text, proxy: proxy,
+                                  loadError: text == nil ? (chapterErrors[prev] ?? "加载失败") : nil)
                 }
+                isLoadingMore = false
             }
         }
     }
 
-    private func appendSegment(chapter: ReaderChapter, text: String?, advanceProgress: Bool = true) {
-        segments.append(ReaderChapter(title: chapter.title, text: text, url: chapter.url, image: nil, isImagePage: chapter.isImagePage))
+    private func appendSegment(chapter: ReaderChapter, text: String?, advanceProgress: Bool = true,
+                               loadError: String? = nil) {
+        segments.append(ReaderChapter(title: chapter.title, text: text, url: chapter.url, image: nil,
+                                      isImagePage: chapter.isImagePage, loadError: loadError))
         lastLoadedIndex += 1
         trimPageCache()
         guard advanceProgress else { return }
@@ -1019,8 +1074,10 @@ struct BookReaderView: View {
         bookStore.updateProgress(bookID: book.id, chapterIndex: lastLoadedIndex)
     }
 
-    private func finishPrepend(chapter: ReaderChapter, text: String?, proxy: ScrollViewProxy) {
-        segments.insert(ReaderChapter(title: chapter.title, text: text, url: chapter.url, image: nil, isImagePage: chapter.isImagePage), at: 0)
+    private func finishPrepend(chapter: ReaderChapter, text: String?, proxy: ScrollViewProxy,
+                               loadError: String? = nil) {
+        segments.insert(ReaderChapter(title: chapter.title, text: text, url: chapter.url, image: nil,
+                                      isImagePage: chapter.isImagePage, loadError: loadError), at: 0)
         firstLoadedIndex -= 1
         currentIndex = firstLoadedIndex
         bookStore.updateProgress(bookID: book.id, chapterIndex: firstLoadedIndex)
@@ -1112,7 +1169,7 @@ struct BookReaderView: View {
     private func load() {
         isLoading = true
         errorMessage = nil
-        Task {
+        Task { @MainActor in
             do {
                 let result: [ReaderChapter]
                 if book.supportsRuleReading {
@@ -1127,6 +1184,9 @@ struct BookReaderView: View {
                 let restored = result[safe: savedIndex]
                 await MainActor.run {
                     chapters = result
+                    // 目录重新加载：旧的正文 / 失败记录按下标失效
+                    chapterTexts = [:]
+                    chapterErrors = [:]
                     currentIndex = savedIndex
                     firstLoadedIndex = savedIndex
                     lastLoadedIndex = savedIndex
@@ -1157,13 +1217,13 @@ struct BookReaderView: View {
                     rearmSentinels()
                 }
                 // 网络章节需单独抓取正文
-                if book.supportsRuleReading, restored?.text == nil {
+                if book.supportsRuleReading, let restored, restored.text == nil {
                     let text = await fetchContentText(for: savedIndex)
                     await MainActor.run {
                         // 同步写入 chapterTexts，供分页模式复用（避免切分页时重复抓取）
-                        if !text.isEmpty { chapterTexts[savedIndex] = text }
+                        if let text, !text.isEmpty { chapterTexts[savedIndex] = text }
                         if currentIndex == savedIndex, lastLoadedIndex == savedIndex {
-                            segments = [ReaderChapter(title: restored?.title ?? "", text: text, url: restored?.url)]
+                            segments = [segment(for: restored, index: savedIndex, text: text)]
                         }
                         isLoadingMore = false
                     }
@@ -1200,409 +1260,136 @@ struct BookReaderView: View {
 
     // MARK: - 规则阅读器
 
-    /// 规则阅读器（对应 legado 的 ruleToc / ruleContent 链路）
+    /// 当前书的后台加载器（按需创建；书源被删除时返回 nil）
+    @MainActor
+    private func readerLoader() -> ChapterLoader? {
+        if let loader { return loader }
+        guard let source = matchedSource() else { return nil }
+        let created = ChapterLoader(book: book, source: source)
+        loader = created
+        return created
+    }
+
+    /// 规则阅读器目录（对应 legado 的 ruleBookInfo.tocUrl → ruleToc 链路）。
     ///
-    /// 用书源 ruleToc 抓取目录（纯函数，不修改 @State）。
-    /// bookUrl 可能是相对路径（如 /book/12345.html），需拼接书源基准 URL。
+    /// 抓取、规则解析、JS 全部在 ChapterLoader 的后台队列执行（审计 #1），这里只等结果。
+    /// 目录规则缺失 / 解析失败 / 解析为空时，降级为「单章」而不是抛错卡在错误页：
+    /// 漫画、影视、单页书源常见这种形态，书籍详情页本身就能当正文页继续走 ruleContent。
+    @MainActor
     private func fetchRuleChapters() async throws -> [ReaderChapter] {
         guard let source = matchedSource() else {
             throw RuleError.unsupportedMode("书源不存在或已删除（sourceId=\(book.sourceId ?? "nil")）")
         }
-        let rules = source.ruleToc
-        guard let bookUrlStr = book.bookUrl else {
+        guard let bookUrlStr = book.bookUrl, !bookUrlStr.isEmpty else {
             throw RuleError.unsupportedMode("书籍缺少 bookUrl")
         }
-        let bookURL = resolveURL(bookUrlStr, base: source.bookSourceURL)
-            ?? URLSanitizer.sanitize(bookUrlStr)
-        guard let bookURL else {
-            throw RuleError.unsupportedMode("书籍 URL 无效：\(bookUrlStr)")
-        }
-        // 阅读链路同样合并书源 header（UA / Referer / Cookie），与搜索路径一致
-        var headers = sourceHeaders(source)
-        // 章节目录页常校验 Referer（缺则用书源根兜底），否则返回 404 / 空页
-        if headers["Referer"] == nil && headers["referer"] == nil {
-            headers["Referer"] = bookURL.absoluteString
-        }
-        // 目录规则缺失 / 解析失败 / 解析为空时，降级为「单章」而不是抛错卡在错误页。
-        // 漫画、影视、单页书源常见这种形态（目录由 JS 动态渲染，或压根没有章节列表），
-        // 书籍详情页本身就能当正文页继续走 ruleContent。
-        let single = [ReaderChapter(title: book.displayTitle, text: nil, url: bookURL.absoluteString)]
-        guard let rules = rules, !rules.isEmpty else { return single }
+        // 每次（重新）加载目录都换新的加载器：书源可能刚被编辑过
+        let newLoader = ChapterLoader(book: book, source: source)
+        loader = newLoader
+        let single = [ReaderChapter(title: book.displayTitle, text: nil,
+                                    url: ChapterLoader.absolutize(bookUrlStr, base: source.bookSourceUrl))]
+        let entries: [TocEntry]
         do {
-            let html = try await NetworkService.shared.fetchText(from: bookURL, headers: headers)
-            let extracted = try extractToc(html: html, rules: rules, base: bookURL,
-                                           sourceBase: source.bookSourceURL, source: source)
-            if extracted.isEmpty { return single }
-            return extracted
+            entries = try await newLoader.loadToc()
         } catch {
+            print("[BookReader] 目录抓取失败，降级为单章：\(error.localizedDescription)")
             return single
         }
+        if entries.isEmpty { return single }
+        // 「作用于章节标题」的替换规则对网络书同样生效（审计 #13）；几千章的标题替换放后台
+        let bookName = book.title
+        let sourceName = source.bookSourceName
+        let sourceUrl = source.bookSourceUrl
+        return await Task.detached(priority: .userInitiated) { () -> [ReaderChapter] in
+            let store = ReplaceRuleStore.shared
+            return entries.map { entry in
+                ReaderChapter(
+                    title: store.applyTitle(entry.title, bookName: bookName,
+                                            sourceName: sourceName, sourceUrl: sourceUrl),
+                    text: nil, url: entry.url, isVolume: entry.isVolume, altUrls: entry.altUrls
+                )
+            }
+        }.value
     }
 
-    /// 书源 header 字段 → 请求头字典（ legado header 字段，缺它会被站点 401/403 拒绝）
-    private func sourceHeaders(_ source: BookSource) -> [String: String] {
-        guard let raw = source.header?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let data = raw.data(using: .utf8) else {
-            return [:]
-        }
-        let obj: [String: Any]?
-        if let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            obj = result
-        } else {
-            let converted = raw.replacingOccurrences(of: "'", with: "\"")
-            obj = try? JSONSerialization.jsonObject(
-                with: converted.data(using: .utf8) ?? Data()
-            ) as? [String: Any]
-        }
-        guard let obj else { return [:] }
-        var result: [String: String] = [:]
-        for (key, value) in obj {
-            result[key] = value is String ? value as! String : String(describing: value)
-        }
-        return result
-    }
-
-    /// 抓取指定章节正文（网络章节），返回文本字符串
-    private func fetchContentText(for index: Int) async -> String {
+    /// 抓取指定网络章节正文（ChapterLoader 后台执行，结果回主线程写状态）。
+    /// - Returns: 正文；**nil 表示加载失败**——原因写入 chapterErrors[index]，正文不进任何缓存，
+    ///   以便之后自动 / 手动重试（审计 #8：旧实现把「加载失败：…」当正文永久缓存）。
+    ///   漫画 / 视频章节返回空串（由 comicPages / forceVideoPlayback 接管显示）。
+    @MainActor
+    private func fetchContentText(for index: Int) async -> String? {
         guard chapters.indices.contains(index) else { return "" }
         let chapter = chapters[index]
         if let text = chapter.text, !text.isEmpty { return text }
-        guard let url = chapter.url else {
-            return chapter.text ?? ""
+        guard let url = chapter.url, !url.isEmpty else { return chapter.text ?? "" }
+        guard let loader = readerLoader() else {
+            chapterErrors[index] = "书源不存在或已删除"
+            return nil
         }
-        // 章节 URL 可能是相对路径（如 /chapter/123.html），需拼接基准 URL。
-        // 解析基准（对齐 legado）：书籍详情页 URL 优先，书源根兜底。
-        guard let source = matchedSource() else {
-            return "书源不存在或已删除"
-        }
-        let bookURL = resolveURL(book.bookUrl ?? "", base: source.bookSourceURL)
-        let u = resolveURL(url, base: bookURL)
-            ?? resolveURL(url, base: source.bookSourceURL)
-            ?? URLSanitizer.sanitize(url)
-        guard let u else {
-            return chapter.text ?? ""
-        }
-        let engine = RuleEngine()
-        engine.setSource(source)
-        engine.setBook(book)
-        // baseUrl 必须是当前章节页地址，而不是书源根。影视书源正文 JS 普遍写
-        // `java.startBrowser(baseUrl,title)`——baseUrl 就是 m3u8 直链 / 播放页。
-        // 采集类书源的 bookSourceUrl 甚至只是「资源采集19」这类非 URL 名称。
-        engine.setBaseUrl(u.absoluteString)
-        engine.setChapter(title: chapter.title, nextUrl: chapters[safe: index + 1]?.url)
-        let contentRule = source.ruleContent?.content ?? ""
-        var headers = sourceHeaders(source)
-        // 正文页防盗链普遍校验 Referer（缺则按书籍详情页兜底），否则 HTTP 404
-        if headers["Referer"] == nil && headers["referer"] == nil, let ref = bookURL?.absoluteString {
-            headers["Referer"] = ref
-        }
-
-        // 404 时的候选基准（依次重试）：当前 URL → 书源根 → 书籍详情页
-        let retryBases: [URL?] = [source.bookSourceURL, bookURL]
-        var retried: [URL] = []
-
-        do {
-            return try await fetchAndExtract(
-                url: u, engine: engine, contentRule: contentRule,
-                headers: headers, index: index, title: chapter.title
-            )
-        } catch let netError as NetworkError {
-            // 403 / 404 常见于章节 URL 拼错或防盗链：换基准重新解析重试。
-            // v44 起 403 也纳入——漫画站 WAF 对畸形路径直接回 403（公子截图实证）。
-            var retryCode: Int? = nil
-            if case .badStatus(let status) = netError, status == 403 || status == 404 {
-                retryCode = status
+        chapterErrors[index] = nil
+        let result = await loader.loadContent(
+            title: chapter.title, url: url, altUrls: chapter.altUrls,
+            nextChapterUrl: chapters[safe: index + 1]?.url
+        )
+        // 期间目录可能已重新加载：章节地址变了就丢弃结果
+        let stillSame = chapters.indices.contains(index) && chapters[index].url == url
+        switch result {
+        case .text(let text):
+            if stillSame {
+                chapters[index].text = text
+                chapterTexts[index] = text
             }
-            guard let code = retryCode else {
-                return "加载失败：\(netError.localizedDescription)（\(u.absoluteString)）"
-            }
-            for base in retryBases {
-                if let candidate = resolveURL(url, base: base),
-                   candidate != u, !retried.contains(candidate) {
-                    retried.append(candidate)
-                    do {
-                        return try await fetchAndExtract(
-                            url: candidate, engine: engine, contentRule: contentRule,
-                            headers: headers, index: index, title: chapter.title
-                        )
-                    } catch {
-                        continue
-                    }
-                }
-            }
-            return "加载失败：HTTP \(code)（\(u.absoluteString)）"
-        } catch {
-            return "加载失败：\(error.localizedDescription)（\(u.absoluteString)）"
-        }
-    }
-
-    /// 抓取章节页并提取正文，缓存到章节
-    private func fetchAndExtract(url: URL,
-                                 engine: RuleEngine,
-                                 contentRule: String,
-                                 headers: [String: String],
-                                 index: Int,
-                                 title: String) async throws -> String {
-        let html = try await NetworkService.shared.fetchText(from: url, headers: headers)
-        // 404 换基准重试时 baseUrl 也要跟着换，否则 JS 里的 baseUrl 指向上一次的地址。
-        engine.setBaseUrl(url.absoluteString)
-        VideoIntentStore.shared.clear(page: url.absoluteString)
-        let raw = (try? engine.getString(contentRule, content: html)) ?? ""
-        // 视频书源的「正文」可能是播放地址，也可能只是一段提示 HTML——后者靠
-        // java.startBrowser 的副作用声明播放意图。两者任一命中即切到视频阅读器，
-        // 避免被下面的文本清洗当正文显示。
-        if Self.isVideoPayload(raw) || VideoIntentStore.shared.peek(page: url.absoluteString) != nil {
-            await MainActor.run { forceVideoPlayback = true }
-            return ""
-        }
-        // 漫画 / 图片书源三级兜底（v44，公子 11-06 三张截图实证）：
-        // ① ruleContent 结果；② 章节页原始 HTML——规则只取到 textContent 或失配时，
-        //    图片地址其实还留在页面里；③ 隐藏 WebView 真实执行页面 JS 后的 DOM——
-        //    卡拉漫画这类站点把图片地址加密（player_aaaa encrypt=3），由 JS 解密后
-        //    才插入 <img>，纯 HTML 里一张图都没有，只靠前两级必然显示「本章无内容」。
-        var images = ComicPageDetector.imageURLs(from: raw, base: url)
-        let textOnlyRule = raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let comicChapter = Self.looksLikeComicChapter(title: title, raw: raw)
-        if images.count < 2 {
-            let fromHTML = ComicPageDetector.imageURLs(from: html, base: url)
-            if fromHTML.count > images.count { images = fromHTML }
-        }
-        if images.count < 2 && (textOnlyRule || comicChapter) {
-            let probed = await ComicPageProbe.imageURLStrings(from: url, headers: headers)
-            if !probed.isEmpty {
-                let fromDOM = ComicPageDetector.imageURLs(
-                    from: probed.joined(separator: "\n"), base: url, looseLines: true)
-                if fromDOM.count > images.count { images = fromDOM }
-            }
-        }
-        let imageOnly = !images.isEmpty && ComicPageDetector.isImageOnlyPayload(raw)
-        let comicSignal = imageOnly || textOnlyRule || comicChapter
-        let manyImages = images.count >= 2 && (comicSignal || ComicPageDetector.isImageOnlyPayload(html))
-        let singleLongImage = images.count == 1 && comicSignal
-        if manyImages || singleLongImage {
-            await MainActor.run {
-                comicPages = images
-                comicHeaders = headers
-                comicReferer = url.absoluteString
-            }
-            return ""
-        }
-        await MainActor.run {
             comicPages = []
             comicReferer = nil
+            return text
+        case .comic(let images, let headers, let referer):
+            comicPages = images
+            comicHeaders = headers
+            comicReferer = referer
+            return ""
+        case .video:
+            forceVideoPlayback = true
+            return ""
+        case .failure(let message):
+            if stillSame { chapterErrors[index] = message }
+            return nil
         }
-        // 内容清洗：部分书源（如 dbxsd）ruleContent 抽取到的是原始 HTML（含 <div> 开标签 /
-        // <script> 防爬脚本 / <p> 标签），须对齐 legado 标准「内容清洗」——去 script/style、
-        // 块标签转换行、去残余标签、解码实体，否则正文混入标签。
-        let cleaned = Self.cleanChapterContent(raw)
-        // 替换净化（对齐 legado ReplaceRule）：清洗后再按规则去广告 / 修正文
-        let source = matchedSource()
-        let text = ReplaceRuleStore.shared.applyContent(
-            cleaned, bookName: book.title,
-            sourceName: source?.bookSourceName, sourceUrl: source?.bookSourceUrl
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalText = text.isEmpty ? "（本章无内容）" : text
-        await MainActor.run {
-            if chapters.indices.contains(index) {
-                chapters[index].text = finalText
-            }
-        }
-        return finalText
     }
 
-    // MARK: - 内容清洗
-
-    /// 章节名 / 正文是否呈现漫画特征（卷、话、页、p、集、chapter…），
-    /// 用于放宽「只有一张图也切图片页」的条件，覆盖长图 / 单页章节。
-    static func looksLikeComicChapter(title: String, raw: String) -> Bool {
-        let t = title.lowercased()
-        let marks = ["卷", "话", "页", "p)", "p）", "集", "chapter", "episode", "page"]
-        if marks.contains(where: { t.contains($0) }) { return true }
-        let r = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !r.isEmpty, r.count < 800 {
-            let lower = r.lowercased()
-            if lower.contains("<img") || lower.contains("data-original") { return true }
+    /// 网络章正文对应的段：成功给正文，失败给带错误信息的占位段（滚动模式显示「重试」）
+    private func segment(for chapter: ReaderChapter, index: Int, text: String?) -> ReaderChapter {
+        if let text {
+            return ReaderChapter(title: chapter.title, text: text, url: chapter.url, isImagePage: chapter.isImagePage)
         }
-        return false
+        return ReaderChapter(title: chapter.title, text: nil, url: chapter.url,
+                             loadError: chapterErrors[index] ?? "加载失败")
     }
 
-    /// 判断正文规则结果是否为「视频载荷」（播放地址而非可读正文）。
-    /// 判定条件刻意收紧：必须含媒体特征，且主体是单个 / 少量 URL 或 JSON 行，
-    /// 避免长篇正文里偶然出现 "m3u8" 字样被误判成视频章节。
-    /// 支持 legado 的 URL + ##$##,{选项} 与 URL + ,{"webView":true} 两种写法。
-    static func isVideoPayload(_ raw: String) -> Bool {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty, s.count <= 8192 else { return false }
-        if s.uppercased().hasPrefix("#EXTM3U") { return true }
-        let lower = s.lowercased()
-        let mediaMarks = [".m3u8", ".mp4", ".mpd", ".flv", ".m4v", ".mkv",
-                          ".webm", "m3u8", "webview\":true", "webview\": true",
-                          // 部分视频书源的正文规则只返回播放页 URL（无媒体后缀、无选项）
-                          "/play/", "/vodplay/", "/vod/", "/video/", "/player/", "/watch/"]
-        guard mediaMarks.contains(where: { lower.contains($0) }) else { return false }
-        let lines = s.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard lines.count <= 8 else { return false }
-        for line in lines {
-            let body = line.components(separatedBy: "##$##").first ?? line
-            let urlPart = (body.components(separatedBy: ",{").first ?? body)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if urlPart.hasPrefix("{") { continue } // JSON 形态（{"url":...}）
-            guard urlPart.hasPrefix("http://") || urlPart.hasPrefix("https://")
-                    || urlPart.hasPrefix("//") else { return false }
-            if urlPart.contains(" ") { return false }
+    /// 滚动模式：重试某个加载失败的章节段
+    @MainActor
+    private func retrySegment(_ chapterIndex: Int) {
+        guard !retryingChapters.contains(chapterIndex) else { return }
+        retryingChapters.insert(chapterIndex)
+        chapterErrors[chapterIndex] = nil
+        Task { @MainActor in
+            let text = await fetchContentText(for: chapterIndex)
+            retryingChapters.remove(chapterIndex)
+            let offset = chapterIndex - firstLoadedIndex
+            guard segments.indices.contains(offset), let chapter = chapters[safe: chapterIndex] else { return }
+            let old = segments[offset]
+            var updated = segment(for: chapter, index: chapterIndex, text: text)
+            if text != nil { updated.loadError = nil }
+            // 保留原段 id，避免 ForEach 整段重建打断滚动
+            updated.id = old.id
+            segments[offset] = updated
         }
-        return true
     }
 
-    /// 章节正文 HTML 清洗（对齐 legado BookContent.cleanContent）：
-    /// 1) 去除 <script>/<style> 块（含跨行）；2) 块级标签 / <br> 转换为换行；
-    /// 3) 去除残余标签；4) 解码常见 HTML 实体；5) 折叠多余空行。
-    /// 对纯文本（@text 抽取）幂等，对 HTML 抽取（@html / outerHTML）可修复标签污染。
-    private static func cleanChapterContent(_ raw: String) -> String {
-        guard !raw.isEmpty else { return raw }
-        var s = raw
-        // 1. 去 script / style 块（含跨行，忽略大小写）
-        s = s.replacingOccurrences(of: #"(?is)<script[\s\S]*?</script>"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"(?is)<style[\s\S]*?</style>"#, with: "", options: .regularExpression)
-        // 2. 块级闭合标签 / <br> → 换行
-        s = s.replacingOccurrences(of: #"(?i)</(p|div|h[1-6]|li|tr|blockquote|br)>|<br\s*/?>"#, with: "\n", options: .regularExpression)
-        // 2b. 块级开标签（带属性）→ 换行
-        s = s.replacingOccurrences(of: #"(?i)<(p|div|h[1-6]|li|tr|blockquote)[^>]*>"#, with: "\n", options: .regularExpression)
-        // 3. 去除残余标签
-        s = s.replacingOccurrences(of: #"<[^>]*>"#, with: "", options: .regularExpression)
-        // 4. 解码实体
-        s = decodeHtmlEntities(s)
-        // 5. 折叠多余空行并去首尾空白
-        s = s.replacingOccurrences(of: #"\n[ \t]*\n[ \t]*\n+"#, with: "\n\n", options: .regularExpression)
-        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s
-    }
-
-    /// 解码常见 HTML 实体（命名 + 十进制/十六进制数字实体）。
-    private static func decodeHtmlEntities(_ s: String) -> String {
-        var r = s
-        let map: [String: String] = [
-            "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"",
-            "&apos;": "'", "&hellip;": "…", "&ldquo;": "“", "&rdquo;": "”",
-            "&lsquo;": "‘", "&rsquo;": "’", "&mdash;": "—", "&ndash;": "–",
-            "&middot;": "·", "&bull;": "•", "&copy;": "©", "&reg;": "®"
-        ]
-        for (k, v) in map { r = r.replacingOccurrences(of: k, with: v) }
-        if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9a-fA-F]+);"#) {
-            let ns = r as NSString
-            let matches = regex.matches(in: r, range: NSRange(location: 0, length: ns.length))
-            for m in matches.reversed() {
-                let ent = ns.substring(with: m.range)
-                let codeStr = String(ent.dropFirst(2).dropLast()).lowercased()
-                var code: UInt32 = 0
-                if codeStr.hasPrefix("x") {
-                    code = UInt32(String(codeStr.dropFirst()), radix: 16) ?? 0
-                } else {
-                    code = UInt32(codeStr) ?? 0
-                }
-                if let scalar = UnicodeScalar(code) {
-                    r = (r as NSString).replacingCharacters(in: m.range, with: String(scalar))
-                }
-            }
-        }
-        return r
-    }
-
-    // MARK: - 目录提取
-
-    /// 从目录页 HTML 按规则提取章节列表（对应 legado TocAnalyzer 的 per-element 语义）：
-    /// chapterList 求值产元素列表（CSS / XPath / JSON / 正则 / JS），
-    /// chapterName / chapterUrl 逐元素求值（$N 分组、{{$.field}} 按元素回填）。
-    /// 引擎实例贯穿目录抓取，@put/@get 变量在 chapterList → 字段间共享。
-    private func extractToc(html: String, rules: SourceRuleSet, base: URL, sourceBase: URL? = nil, source: BookSource? = nil) throws -> [ReaderChapter] {
-        let listRule = rules.chapterList ?? ""
-        let nameRule = rules.chapterName ?? ""
-        let urlRule = rules.chapterUrl ?? ""
-
-        let engine = RuleEngine()
-        if let source {
-            engine.setSource(source)
-        }
-        // baseUrl 用目录页（书籍详情页）URL——起点 chapterUrl 的 JS 从 baseUrl 提取书籍 ID
-        engine.setBaseUrl(base.absoluteString)
-        engine.setBook(book)
-        engine.setChapter(title: nil, nextUrl: nil)
-
-        var ruleError: String?
-        let items = BookListAnalyzer.items(rule: listRule, html: html, engine: engine, ruleError: &ruleError)
-        guard !items.isEmpty else {
-            if let ruleError {
-                throw RuleError.ruleFailed(ruleError)
-            }
-            return []
-        }
-
-        var result: [ReaderChapter] = []
-        for item in items {
-            let name = BookListAnalyzer.field(nameRule, item: item, engine: engine)
-            guard !name.isEmpty else { continue }
-            let urlRel = BookListAnalyzer.field(urlRule, item: item, engine: engine)
-            // 章节 URL 解析基准（对齐 legado）：**目录页（书籍详情页）URL 优先**，
-            // 书源根兜底。纯相对文件名（如 `456.html`）只有相对目录页才正确；
-            // 带前导 `/` 的绝对路径对两者等价。
-            let resolved = resolveURL(urlRel, base: base)
-                ?? resolveURL(urlRel, base: sourceBase)
-                ?? URLSanitizer.sanitize(urlRel)
-            let isVolumeText = BookListAnalyzer.field(rules.isVolume, item: item, engine: engine)
-            result.append(ReaderChapter(
-                title: name,
-                text: nil,
-                url: resolved?.absoluteString,
-                isVolume: isVolumeText == "true" || isVolumeText == "1"
-            ))
-        }
-        return result
-    }
-
-    /// 规则求值可能把多个候选值用换行拼成一个字符串（RuleEngine.stringValue 对数组
-    /// join("\n")）。整串交给 URL(string:) 会把换行编码成 %0A，请求
-    /// `https://…/67213.html%0A/comic/67213.html` 这样的畸形路径 → HTTP 403
-    /// （公子 11-06 截图逐字实证）。这里按行拆开，优先挑「不是目录页」的章节链接。
-    private func urlFieldCandidates(_ raw: String, avoiding page: String?) -> [String] {
-        let lines = raw.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        var seen = Set<String>()
-        var unique: [String] = []
-        for line in lines where !seen.contains(line) {
-            seen.insert(line)
-            unique.append(line)
-        }
-        guard unique.count > 1, let page else { return unique }
-        let chapterMarks = ["chapter", "/read", "read/", "/page", "episode",
-                            "-1-", "-2-", "话", "卷", "页", "/p/"]
-        func score(_ s: String) -> Int {
-            let lower = s.lowercased()
-            var v = 0
-            if chapterMarks.contains(where: { lower.contains($0) }) { v += 2 }
-            if lower == page.lowercased() || lower.hasSuffix(page.lowercased()) { v -= 3 }
-            if lower.contains("/comic/") && !lower.contains("chapter") { v -= 1 }
-            return v
-        }
-        // 稳定排序：分数降序，同分保持原顺序
-        return unique.enumerated()
-            .sorted { a, b in
-                let sa = score(a.element), sb = score(b.element)
-                return sa == sb ? a.offset < b.offset : sa > sb
-            }
-            .map { $0.element }
-    }
-
-    private func resolveURL(_ relative: String, base: URL?) -> URL? {
-        guard !relative.isEmpty else { return nil }
-        for candidate in urlFieldCandidates(relative, avoiding: base?.absoluteString) {
-            if let url = URLSanitizer.sanitize(candidate) { return url }
-            if let base, let u = URL(string: candidate, relativeTo: base)?.absoluteURL { return u }
-        }
-        return nil
+    /// 分页模式：重试某个加载失败的章节
+    @MainActor
+    private func retryPagedChapter(_ chapterIndex: Int) {
+        chapterErrors[chapterIndex] = nil
+        Task { _ = await ensureChapterText(chapterIndex) }
     }
 }
 

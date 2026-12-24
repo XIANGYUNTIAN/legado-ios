@@ -594,14 +594,27 @@ enum SearchCoordinator {
             // legado 基准：bookUrl 优先相对「搜索结果页（bookList 求值页）」解析，源根兜底。
             // 原顺序（先源根后搜索页）会让「相对搜索页目录」的详情 URL 解析到错误地址，
             // 进书架后目录/正文请求 404。
-            let resolved = resolveURL(bookUrlRaw, base: base)
-                ?? resolveURL(bookUrlRaw, base: source.bookSourceURL)
-                ?? URLSanitizer.sanitize(bookUrlRaw)
+            let bookUrlFinal: String
+            if AnalyzeUrl.splitOptions(bookUrlRaw).1 != nil {
+                // 带 `,{选项}`（POST / charset / webView）的详情地址：只绝对化地址部分、保留选项，
+                // 阅读器经 AnalyzeUrl 发请求（旧实现整串交给 URLSanitizer → nil → 只能存相对原文）
+                bookUrlFinal = ChapterLoader.absolutize(bookUrlRaw, base: base.absoluteString)
+            } else {
+                let resolved = resolveURL(bookUrlRaw, base: base)
+                    ?? resolveURL(bookUrlRaw, base: source.bookSourceURL)
+                    ?? URLSanitizer.sanitize(bookUrlRaw)
+                bookUrlFinal = resolved?.absoluteString ?? bookUrlRaw
+            }
+            // 搜索阶段 @put 的变量按 bookUrl 持久化，目录 / 正文阶段可 @get（legado SearchBook.variable，审计 #6）
+            let snapshot = engine.variableSnapshot
+            if !snapshot.isEmpty, let varKey = BookVariableStore.key(for: bookUrlFinal) {
+                BookVariableStore.shared.merge(snapshot, book: varKey)
+            }
             result.append(ExploredBook(
                 name: name,
                 author: BookListAnalyzer.field(rules.author, item: item, engine: engine),
                 intro: BookListAnalyzer.field(rules.intro, item: item, engine: engine),
-                bookUrl: resolved?.absoluteString ?? bookUrlRaw,
+                bookUrl: bookUrlFinal,
                 coverUrl: BookListAnalyzer.field(rules.coverUrl, item: item, engine: engine),
                 lastChapter: BookListAnalyzer.field(rules.lastChapter, item: item, engine: engine)
             ))

@@ -161,6 +161,9 @@ enum JsBridgeError: LocalizedError {
     var name: String { get }
     var author: String { get }
     var originName: String { get }
+    /// legado Book.getVariable(key) / putVariable(key, value)：书籍级变量（与 @put / java.put 同一张表）
+    func getVariable(_ key: JSValue?) -> String
+    func putVariable(_ key: String, _ value: JSValue?) -> String
 }
 
 @objc final class JsBook: NSObject, JsBookExports {
@@ -177,6 +180,26 @@ enum JsBridgeError: LocalizedError {
     var name: String { book.title }
     var author: String { book.author }
     var originName: String { book.originName ?? "" }
+
+    func getVariable(_ key: JSValue?) -> String {
+        guard let bookKey = BookVariableStore.key(for: book.bookUrl) else { return "" }
+        guard let key, !key.isUndefined, !key.isNull, let name = key.toString() else {
+            // 无参：返回整张变量表的 JSON（legado Book.variable 文本）
+            let all = BookVariableStore.shared.variables(book: bookKey)
+            guard let data = try? JSONSerialization.data(withJSONObject: all),
+                  let text = String(data: data, encoding: .utf8) else { return "" }
+            return text
+        }
+        return BookVariableStore.shared.get(name, book: bookKey) ?? ""
+    }
+
+    func putVariable(_ key: String, _ value: JSValue?) -> String {
+        let text = value.map { ($0.isUndefined || $0.isNull) ? "" : ($0.toString() ?? "") } ?? ""
+        if let bookKey = BookVariableStore.key(for: book.bookUrl) {
+            BookVariableStore.shared.put(key, text, book: bookKey)
+        }
+        return text
+    }
 }
 
 // MARK: - 同步结果盒（泛型，文件作用域）
@@ -388,15 +411,47 @@ private final class ResultBox<T> {
         return result
     }
 
-    /// body 参数编码：字符串原样；字典按表单编码
-    private func encodeBody(_ body: JSValue?, fallback: String?) -> Data? {
-        if let body, !body.isUndefined, !body.isNull {
-            if let text = body.toString() { return text.data(using: .utf8) }
-            if let dict = body.toObject() as? [String: Any] {
-                let form = dict.map { "\($0.key)=\(String(describing: $0.value))" }.joined(separator: "&")
-                return form.data(using: .utf8)
-            }
+    /// body 参数编码（审计 #15）：字符串（含 String 包装对象）原样；普通对象按表单编码
+    /// （`k=v&k2=v2`，值做 URL 编码；请求头声明 JSON 时发 JSON）；其余退回 toString。
+    /// 旧实现先 `toString()`——对象的 toString 永远非 nil（"[object Object]"），字典分支走不到。
+    private func encodeBody(_ body: JSValue?, fallback: String?, headers: inout [String: String]) -> Data? {
+        guard let body, !body.isUndefined, !body.isNull else {
+            return fallback?.data(using: .utf8)
         }
+        if let text = JsBytes.primitiveString(body) {
+            return text.data(using: .utf8)
+        }
+        if body.isObject, !body.isArray, let dict = body.toObject() as? [String: Any] {
+            let contentType = headers.first { $0.key.caseInsensitiveCompare("Content-Type") == .orderedSame }?.value ?? ""
+            if contentType.lowercased().contains("json"),
+               JSONSerialization.isValidJSONObject(dict),
+               let data = try? JSONSerialization.data(withJSONObject: dict) {
+                return data
+            }
+            let form = dict.keys.sorted().map { key -> String in
+                let value = dict[key]
+                let text: String
+                switch value {
+                case let s as String: text = s
+                case let n as NSNumber: text = n.stringValue
+                case nil, is NSNull: text = ""
+                default:
+                    if let v = value, JSONSerialization.isValidJSONObject(v),
+                       let data = try? JSONSerialization.data(withJSONObject: v),
+                       let json = String(data: data, encoding: .utf8) {
+                        text = json
+                    } else {
+                        text = String(describing: value!)
+                    }
+                }
+                return "\(key)=\(AnalyzeUrl.urlEncode(text, encoding: .utf8))"
+            }.joined(separator: "&")
+            if contentType.isEmpty {
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            }
+            return form.data(using: .utf8)
+        }
+        if let text = body.toString() { return text.data(using: .utf8) }
         return fallback?.data(using: .utf8)
     }
 
@@ -501,10 +556,11 @@ private final class ResultBox<T> {
 
     func post(_ url: String, _ body: JSValue?, _ headers: JSValue?) -> JsResponse {
         let parsed = parseOptions(headers)
-        let bodyData = encodeBody(body, fallback: parsed.body)
+        var requestHeaders = parsed.headers
+        let bodyData = encodeBody(body, fallback: parsed.body, headers: &requestHeaders)
         do {
             let (text, headerMap, code) = try performSyncRequest(
-                urlString: url, method: "POST", body: bodyData, headers: parsed.headers
+                urlString: url, method: "POST", body: bodyData, headers: requestHeaders
             )
             return JsResponse(body: text, headers: headerMap, code: code)
         } catch {
@@ -597,6 +653,14 @@ private final class ResultBox<T> {
     func startBrowserAwait(_ url: String, _ title: String) -> String {
         guard let presenter = Self.webViewPresenter, !Self.suppressWebViewUI else {
             return (try? performSyncRequest(urlString: url, method: "GET", body: nil, headers: [:]).0) ?? ""
+        }
+        // 审计 #1：绝不能在主线程上等信号量——sheet 需要主线程才能弹出，
+        // 在主线程 wait 必然冻结 30 秒再返回空串。主线程调用（理论上阅读链路已全部挪到后台，
+        // 这里是兜底）只异步弹出验证页、不等待，直接返回空串，由书源 JS 自行降级 / 用户重试。
+        if Thread.isMainThread {
+            print("[rule-js] startBrowserAwait 在主线程被调用，不等待：\(url)")
+            DispatchQueue.main.async { presenter(url, title) }
+            return ""
         }
         let semaphore = DispatchSemaphore(value: 0)
         webViewLock.lock()

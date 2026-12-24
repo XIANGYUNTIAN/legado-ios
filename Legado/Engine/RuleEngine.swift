@@ -23,6 +23,9 @@ final class RuleEngine {
 
     /// 规则变量（@put / @get / java.put / java.get），同一实例跨字段共享
     private var variables: [String: String] = [:]
+    /// 书籍级变量表 key（setBook 时绑定）：put 写穿 BookVariableStore，get 本地缺失时回落读取，
+    /// 使「搜索 / 目录阶段 put、正文阶段 get」跨引擎实例、跨会话生效（legado book.variable 语义）
+    private var bookVariableKey: String?
     /// 最近一次正则求值的分组（$N 回填来源，per-element 时按元素更新）
     private var lastRegexGroups: [String] = []
     /// java.setContent 设置的当前内容（优先级高于调用方传入的 content）
@@ -56,7 +59,20 @@ final class RuleEngine {
     // MARK: - 上下文绑定（搜索 / 目录 / 正文场景注入）
 
     func setSource(_ source: BookSource?) { jsBridge.source = source }
-    func setBook(_ book: Book?) { jsBridge.book = book }
+    func setBook(_ book: Book?) {
+        jsBridge.book = book
+        bookVariableKey = BookVariableStore.key(for: book?.bookUrl)
+    }
+
+    /// 清掉上一次求值残留的瞬时状态（java.setContent 内容、正则分组）。
+    /// 引擎按书复用（每章不再 new）时，每次章节 / 目录求值前调用，避免串章。
+    func resetTransientState() {
+        jsContent = nil
+        lastRegexGroups = []
+    }
+
+    /// 当前实例的变量快照（搜索阶段按结果 bookUrl 持久化用）
+    var variableSnapshot: [String: String] { variables }
     func setBaseUrl(_ url: String?) { jsBridge.baseUrl = url ?? "" }
     func setChapter(title: String?, nextUrl: String?) {
         jsBridge.chapterTitle = title ?? ""
@@ -125,7 +141,11 @@ final class RuleEngine {
             context.setObject(NSNumber(value: page), forKeyedSubscript: "searchPage" as NSString)
         }
         setupJSContext(context, content: jsContent ?? "", result: result)
-        let value = context.evaluateScript(Self.rewriteJavaIdioms(js))
+        // URL 场景沿用全局求值（完成值即地址）；脚本无法作为程序解析（顶层 return）时退回函数包装
+        let code = Self.rewriteJavaIdioms(js)
+        let value = isValidProgram(context, code)
+            ? context.evaluateScript(code)
+            : context.evaluateScript("(function(){ \(code)\n})()")
         if let exception = context.exception {
             context.exception = nil
             throw RuleError.jsError(exception.toString())
@@ -174,11 +194,18 @@ final class RuleEngine {
     /// 对应 AnalyzeRule.put
     func put(_ key: String, _ value: String) {
         variables[key] = value
+        if let bookKey = bookVariableKey {
+            BookVariableStore.shared.put(key, value, book: bookKey)
+        }
     }
 
     /// 对应 AnalyzeRule.get
     func get(_ key: String) -> String {
-        variables[key] ?? ""
+        if let value = variables[key] { return value }
+        if let bookKey = bookVariableKey, let value = BookVariableStore.shared.get(key, book: bookKey) {
+            return value
+        }
+        return ""
     }
 
     /// 最近一次求值的内容（java.getElement / 调试用）
@@ -753,7 +780,9 @@ final class RuleEngine {
   });
   if (typeof Packages !== 'undefined' && Packages.java) {
     Packages.java.lang = Packages.java.lang || {};
-    Packages.java.lang.String = function(v){ return new String((v && typeof v === "object" && v.length !== undefined && typeof v[0] === "number") ? utf8Decode(v) : String(v)); };
+    // 普通调用返回原始字符串；`new` 调用必须返回对象（构造函数返回原始值会被 new 丢弃），
+    // 此时返回 String 包装对象，由 JsBytes.from 识别并按字符串取字节（审计 #16）
+    Packages.java.lang.String = function(v){ var s = String((v && typeof v === "object" && v.length !== undefined && typeof v[0] === "number") ? utf8Decode(v) : (v == null ? '' : v)); return new.target ? new String(s) : s; };
   }
 })();
 """#
@@ -805,29 +834,44 @@ final class RuleEngine {
         }
     }
 
-    /// 包装 JS 以求回「脚本完成值」。
+    /// 求回 JS「脚本完成值」（审计 #5）。
     ///
     /// legado 的 evalJS 等价于全局 `eval`，脚本最后一条表达式的值就是规则结果。
-    /// 流通的影视类书源大量依赖此语义：
+    /// 流通书源大量依赖此语义：
     /// - 目录规则 `$..vod_play_url\n@js: … json.push(…); json`（末尾裸变量返回数组）；
-    /// - 正文规则 `@js: java.startBrowser(url,title); '<p>播放</p>'`（末尾字符串字面量）。
-    /// 旧实现包成 `(function(){ … })()`，函数无 return → 完成值丢失，目录解析为空、
-    /// 正文返回空串。改用直接 eval 保留完成值，同时仍由外层函数隔离作用域。
-    /// 含 `return` 的脚本不能进 eval（语法非法），保留原函数包装路径。
-    private static func wrapJSForCompletionValue(_ js: String) -> String {
-        if js.range(of: #"\breturn\b"#, options: .regularExpression) != nil {
-            return "(function(){ \(js) })()"
+    /// - 正文规则 `@js: java.startBrowser(url,title); '<p>播放</p>'`（末尾字符串字面量）；
+    /// - `function f(s){ return … }; f(result)`（**内部函数**里有 return，完成值仍是 f(result)）。
+    ///
+    /// 旧实现只要源码里出现 `\breturn\b`（包括内部函数的 return）就改用 `(function(){…})()`
+    /// 包装，第三种写法的完成值丢失 → 字段 / 正文为空。
+    /// 现在：先用 JSCheckScriptSyntax 判断脚本能否作为程序解析（只解析不执行）：
+    /// 能 → 走 `eval` 取完成值；不能（典型是顶层 `return`）→ 才退回函数包装。
+    /// 两条路径都不会执行两次脚本（避免 java.ajax 等副作用重复）。
+    private func runScriptForCompletion(_ context: JSContext, _ js: String) -> JSValue? {
+        if isValidProgram(context, js),
+           let data = try? JSONSerialization.data(withJSONObject: [js], options: []),
+           let literal = String(data: data, encoding: .utf8), literal.count >= 2 {
+            let encoded = String(literal.dropFirst().dropLast())
+            return context.evaluateScript("(function(){ return eval(\(encoded)); })()")
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: [js], options: []),
-              let literal = String(data: data, encoding: .utf8), literal.count >= 2 else {
-            return "(function(){ \(js) })()"
-        }
-        let encoded = String(literal.dropFirst().dropLast())
-        return "(function(){ return eval(\(encoded)); })()"
+        return context.evaluateScript("(function(){ \(js)\n})()")
+    }
+
+    /// 语法检查缓存：目录 3000 项 × 字段 JS 时同一脚本反复求值，避免重复解析
+    private var syntaxCache: [String: Bool] = [:]
+
+    private func isValidProgram(_ context: JSContext, _ code: String) -> Bool {
+        if let cached = syntaxCache[code] { return cached }
+        let script = JSStringCreateWithUTF8CString(code)
+        defer { JSStringRelease(script) }
+        let ok = JSCheckScriptSyntax(context.jsGlobalContextRef, script, nil, 1, nil)
+        if syntaxCache.count > 512 { syntaxCache.removeAll() }
+        syntaxCache[code] = ok
+        return ok
     }
 
     private func evaluateJSInContext(_ context: JSContext, js: String) throws -> Any? {
-        let value = context.evaluateScript(Self.wrapJSForCompletionValue(Self.rewriteJavaIdioms(js)))
+        let value = runScriptForCompletion(context, Self.rewriteJavaIdioms(js))
         if let exception = context.exception {
             context.exception = nil
             throw RuleError.jsError(exception.toString())
