@@ -98,6 +98,9 @@ struct BookReaderView: View {
     @EnvironmentObject private var settings: ReaderSettings
     /// 听书控制器（系统朗读，逐段读、自动连章）
     @StateObject private var tts = SpeechController()
+    /// 听书跟页（分页模式）：当前朗读段落的章内偏移与令牌
+    @State private var ttsFollowOffset: Int? = nil
+    @State private var ttsFollowToken = 0
     /// 错误页必须能主动退出：沉浸模式会隐藏导航栏，仅靠系统返回按钮会「卡死」。
     @Environment(\.dismiss) private var dismiss
 
@@ -333,6 +336,8 @@ struct BookReaderView: View {
                 saveCurrentPagePosition()
                 tts.stop()
             }
+            .onChange(of: tts.paragraphIndex) { _, _ in followSpeechInPagedMode() }
+            .onChange(of: tts.paragraphs.count) { _, _ in followSpeechInPagedMode() }
             .onChange(of: settings.pageMode) { _, mode in
                 if mode == .page {
                     // 进入分页模式：恢复退出前页位置（章内字符偏移），并预取当前章正文避免空白。
@@ -390,6 +395,9 @@ struct BookReaderView: View {
                 },
                 // 设置变化 → 强制重排（改字号/字距/行距/背景/日夜间当前页立即重排）
                 reflowToken: reflowToken,
+                // 听书跟页：朗读到哪页翻到哪页
+                followOffset: ttsFollowOffset,
+                followToken: ttsFollowToken,
                 // 沉浸「单击中央」：页面模式下由原生 tap 手势触发
                 onImmersiveTap: { immersiveChromeVisible.toggle() }
             )
@@ -426,6 +434,9 @@ struct BookReaderView: View {
                             }
                             if segment.isImagePage {
                                 pageImageView(chapterIndex: chapterIndex)
+                            } else if tts.isActive, tts.chapterIndex == chapterIndex, !tts.paragraphs.isEmpty {
+                                // 听书中：按段渲染，高亮正在朗读的段落，便于自动滚动跟读
+                                ttsParagraphsView
                             } else {
                                 Text(segment.text?.isEmpty == false ? segment.text! : "（本章无内容）")
                                     .font(settings.textFont)
@@ -496,6 +507,12 @@ struct BookReaderView: View {
             // 必须在此主动衔接，否则表现为「滑到底也不换章」。
             .onChange(of: sentinelsArmed) { _, armed in
                 if armed { evaluatePreload(proxy: proxy) }
+            }
+            .onChange(of: tts.paragraphIndex) { _, index in
+                guard tts.isActive, settings.pageMode == .scroll, tts.chapterIndex == currentIndex else { return }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo("tts-p-\(index)", anchor: .center)
+                }
             }
             .onChange(of: scrollToTopTrigger) { _, _ in
                 withAnimation { proxy.scrollTo("topAnchor", anchor: .top) }
@@ -645,6 +662,41 @@ struct BookReaderView: View {
     }
 
     // MARK: - 听书
+
+    /// 滚动模式听书时的正文：逐段渲染并高亮当前段（每段带 id 供 scrollTo 定位）
+    private var ttsParagraphsView: some View {
+        VStack(alignment: .leading, spacing: settings.lineSpacing + 6) {
+            ForEach(Array(tts.paragraphs.enumerated()), id: \.offset) { index, paragraph in
+                if !(tts.titleInjected && index == 0) {
+                    Text(paragraph)
+                        .font(settings.textFont)
+                        .tracking(CGFloat(settings.letterSpacing))
+                        .lineSpacing(settings.lineSpacing)
+                        .multilineTextAlignment(.leading)
+                        .foregroundStyle(settings.effectiveForeground)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.accentColor.opacity(index == tts.paragraphIndex ? 0.18 : 0))
+                        )
+                        .id("tts-p-\(index)")
+                }
+            }
+        }
+    }
+
+    /// 分页模式听书：段落切换时把偏移交给 PagedReaderView 翻页
+    @MainActor
+    private func followSpeechInPagedMode() {
+        guard tts.isActive, settings.pageMode == .page, tts.chapterIndex == currentIndex else { return }
+        var header = 0
+        if settings.showChapterHeader, let title = chapters[safe: currentIndex]?.title, !title.isEmpty {
+            header = (title as NSString).length + 2   // pageText = title + "\n\n" + body
+        }
+        ttsFollowOffset = header + tts.currentOffset
+        ttsFollowToken += 1
+    }
 
     /// 从当前章开始朗读；已在听书时再次点按即停止
     @MainActor

@@ -40,6 +40,9 @@ struct PagedReaderView: UIViewControllerRepresentable {
     /// 保证改字号/字距/行距/背景/日夜间在当前页立即生效。
     /// 本字段同时作为 updateUIViewController 内 forceRelayout 的兜底比对（重建后首帧不重复重排）。
     var reflowToken: Int = 0
+    /// 听书跟页：章内字符偏移（pageText 坐标）+ 变更令牌；令牌变化时翻到含该偏移的页
+    var followOffset: Int? = nil
+    var followToken: Int = 0
     /// 沉浸模式「单击中央」回调。页面模式下用原生 UITapGestureRecognizer 触发，
     /// 避免被 UIPageViewController 的 pan/卷页手势吞掉（SwiftUI SpatialTapGesture 的失效根因）。
     var onImmersiveTap: () -> Void = {}
@@ -164,6 +167,14 @@ struct PagedReaderView: UIViewControllerRepresentable {
             vc.setViewControllers([target], direction: dir,
                                   animated: settings.pageAnimation != .none)
         }
+
+        // 听书跟页：朗读段落所在页与当前页不同则翻过去（同章内）
+        if followToken != context.coordinator.lastFollowToken {
+            context.coordinator.lastFollowToken = followToken
+            if let offset = followOffset {
+                context.coordinator.follow(offset: offset, chapter: selection)
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -180,6 +191,23 @@ struct PagedReaderView: UIViewControllerRepresentable {
         /// 排版重排令牌（与 parent.reflowToken 比对，变化即强制重排）。
         /// 注：非 private——外层 PagedReaderView.updateUIViewController 会比对它。
         var lastReflowToken = 0
+        var lastFollowToken = 0
+
+        /// 听书跟页：翻到含 offset 的页，并按正常翻页回调同步外层进度（异步，避免视图更新中改状态）
+        func follow(offset: Int, chapter: Int) {
+            guard chapter == currentChapter else { return }
+            let ranges = parent.paginator.pages(chapterIndex: chapter, text: parent.pageText(chapter))
+            guard !ranges.isEmpty else { return }
+            let page = ChapterPaginator.pageIndex(for: offset, in: ranges)
+            guard page != currentPage, let target = pageVC(chapterIndex: chapter, pageIndex: page) else { return }
+            let dir: UIPageViewController.NavigationDirection = page > currentPage ? .forward : .reverse
+            currentPage = page
+            pvc?.setViewControllers([target], direction: dir,
+                                    animated: parent.settings.pageAnimation != .none)
+            let location = ranges[page].location
+            let callback = parent.onPageChange
+            Task { @MainActor in callback(chapter, page, location) }
+        }
         /// 沉浸「单击中央」回调（由 updateUIViewController 随父视图刷新）
         var onImmersiveTap: (() -> Void)?
 
