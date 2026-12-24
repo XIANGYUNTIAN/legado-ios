@@ -1092,7 +1092,21 @@ struct BookReaderView: View {
 
     /// 本地书籍章节提取：按格式分发给 LocalBookReader（txt / epub / pdf / docx / mobi / azw3）。
     private func fetchLocalChapters(at url: URL) async throws -> [ReaderChapter] {
-        try await LocalBookReader.chapters(format: book.format, title: book.displayTitle, at: url)
+        let raw = try await LocalBookReader.chapters(format: book.format, title: book.displayTitle, at: url)
+        // 本地书同样走替换净化（正文 + 勾选「标题」的规则作用于章节名）
+        let store = ReplaceRuleStore.shared
+        let bookName = book.title
+        return raw.map { chapter in
+            var copy = ReaderChapter(
+                title: store.applyTitle(chapter.title, bookName: bookName),
+                text: chapter.text, url: chapter.url, isVolume: chapter.isVolume,
+                image: chapter.image, isImagePage: chapter.isImagePage
+            )
+            if let text = chapter.text, !text.isEmpty {
+                copy.text = store.applyContent(text, bookName: bookName)
+            }
+            return copy
+        }
     }
 
     // MARK: - 规则阅读器
@@ -1292,7 +1306,13 @@ struct BookReaderView: View {
         // 内容清洗：部分书源（如 dbxsd）ruleContent 抽取到的是原始 HTML（含 <div> 开标签 /
         // <script> 防爬脚本 / <p> 标签），须对齐 legado 标准「内容清洗」——去 script/style、
         // 块标签转换行、去残余标签、解码实体，否则正文混入标签。
-        let text = Self.cleanChapterContent(raw)
+        let cleaned = Self.cleanChapterContent(raw)
+        // 替换净化（对齐 legado ReplaceRule）：清洗后再按规则去广告 / 修正文
+        let source = matchedSource()
+        let text = ReplaceRuleStore.shared.applyContent(
+            cleaned, bookName: book.title,
+            sourceName: source?.bookSourceName, sourceUrl: source?.bookSourceUrl
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
         let finalText = text.isEmpty ? "（本章无内容）" : text
         await MainActor.run {
             if chapters.indices.contains(index) {
