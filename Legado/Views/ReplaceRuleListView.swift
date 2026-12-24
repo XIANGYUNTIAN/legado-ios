@@ -36,7 +36,11 @@ struct ReplaceRuleListView: View {
                                     if rule.scopeTitle { tag("标题") }
                                     if !rule.scopeContent { tag("不含正文") }
                                     if let scope = rule.scope, !scope.isEmpty { tag("限定范围") }
+                                    // isPatternValid 走 ReplaceRule 的已编译正则缓存，行渲染不再重复编译
                                     if !rule.isPatternValid { tag("正则无效", color: .red) }
+                                    if store.timedOutRuleIDs.contains(rule.id) {
+                                        tag("执行超时已跳过", color: .red)
+                                    }
                                 }
                             }
                             .contentShape(Rectangle())
@@ -226,6 +230,8 @@ struct ReplaceRuleEditView: View {
                     ))
                 } header: {
                     Text("范围")
+                } footer: {
+                    Text("范围条目按书名、书源名精确匹配，或按书源地址 / 域名（host）全等匹配；多个条目用 , 或 ; 分隔。")
                 }
 
                 Section("测试") {

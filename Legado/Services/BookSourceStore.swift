@@ -25,30 +25,35 @@ enum SourceFetchError: LocalizedError {
 }
 
 /// 书源本地存储（P0：Documents/book_sources.json，对应 Room book_sources 表的子集）
+///
+/// 线程模型：整类 @MainActor（与 BookStore 一致）。`sources` 是 @Published，
+/// 只能在主线程改，否则 UI 读、后台写会产生数组数据竞争并触发
+/// "Publishing changes from background threads"。网络抓取与 JSON 解码放在
+/// nonisolated 的静态方法 / 后台任务里，主线程只做合并与赋值。
+@MainActor
 final class BookSourceStore: ObservableObject {
     @Published private(set) var sources: [BookSource] = []
 
     private let fileURL: URL
+    private let writer: JSONFileWriter<[BookSource]>
 
     init() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         fileURL = documents.appendingPathComponent("book_sources.json")
+        writer = JSONFileWriter(url: fileURL)
         load()
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([BookSource].self, from: data) else {
-            return
-        }
+        // 整文件解码失败时 JSONFileGuard 会先备份原文件，避免下次保存覆盖用户书源
+        guard let decoded = JSONFileGuard.load([BookSource].self, from: fileURL) else { return }
         sources = decoded
     }
 
+    /// 后台编码 + 原子写入，不阻塞主线程
     private func persist() {
-        if let data = try? JSONEncoder().encode(sources) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        writer.scheduleImmediate(sources)
     }
 
     /// 导入 legado 书源 JSON（单对象、数组或 {"sourceUrls": [...]} 包装），按 bookSourceUrl 去重更新
@@ -73,18 +78,26 @@ final class BookSourceStore: ObservableObject {
             return total
         }
 
-        // 2) 普通书源 JSON（单对象或数组）
-        let imported = try BookSource.decode(from: text).filter { !$0.bookSourceUrl.isEmpty }
+        // 2) 普通书源 JSON（单对象或数组）。几百个书源的解码放到后台，主线程只做合并
+        let imported = try await Self.decodeSources(text).filter { !$0.bookSourceUrl.isEmpty }
         guard !imported.isEmpty else {
             throw RuleError.invalidSource("解析到内容但均缺少 bookSourceUrl 字段，不是有效书源")
         }
+        // 在副本上合并后一次性赋值：只发布一次变更，且合并期间 UI 读到的始终是完整数组
+        var merged = sources
+        var indexByUrl: [String: Int] = [:]
+        for (i, s) in merged.enumerated() where indexByUrl[s.bookSourceUrl] == nil {
+            indexByUrl[s.bookSourceUrl] = i
+        }
         for source in imported {
-            if let index = sources.firstIndex(where: { $0.bookSourceUrl == source.bookSourceUrl }) {
-                sources[index] = source
+            if let index = indexByUrl[source.bookSourceUrl] {
+                merged[index] = source
             } else {
-                sources.append(source)
+                indexByUrl[source.bookSourceUrl] = merged.count
+                merged.append(source)
             }
         }
+        sources = merged
         persist()
         return imported.count
     }
@@ -104,7 +117,7 @@ final class BookSourceStore: ObservableObject {
     /// 仅当输入为单行 http(s) 链接时返回 URL，避免把多行 JSON 误判为链接。
     /// 经 URLSanitizer 修复非法字符（空格/中文），否则 URLSession 会抛
     /// "unsupported URL" 且被误报为解码失败。
-    static func linkIfAny(_ text: String) -> URL? {
+    nonisolated static func linkIfAny(_ text: String) -> URL? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.contains("\n"), !trimmed.contains("\r") else { return nil }
         let lower = trimmed.lowercased()
@@ -113,7 +126,7 @@ final class BookSourceStore: ObservableObject {
     }
 
     /// 抓取远端文本（书源 JSON），委托给统一网络层（移动端 UA + UTF-8/GB18030 解码）
-    static func fetchText(from url: URL) async throws -> String {
+    nonisolated static func fetchText(from url: URL) async throws -> String {
         do {
             return try await NetworkService.shared.fetchText(
                 from: url,
@@ -127,7 +140,7 @@ final class BookSourceStore: ObservableObject {
     }
 
     /// 保留旧接口语义（去除 BOM / 首尾空白），供其他模块复用
-    static func stripBOM(_ text: String) -> String {
+    nonisolated static func stripBOM(_ text: String) -> String {
         NetworkService.stripBOM(text)
     }
 
@@ -135,7 +148,7 @@ final class BookSourceStore: ObservableObject {
     /// 注意：旧版 default 分支把 invalidURL / timeout / network 全部映射成
     /// encodingFailed，导致真实原因（如 URL 非法、超时）被"无法解码返回内容
     /// （非文本）"掩盖，必须逐 case 映射。
-    private static func mapNetworkError(_ error: NetworkError) -> Error {
+    private nonisolated static func mapNetworkError(_ error: NetworkError) -> Error {
         switch error {
         case .invalidURL: return SourceFetchError.invalidURL
         case .badStatus(let code): return SourceFetchError.badStatus(code)
@@ -144,6 +157,19 @@ final class BookSourceStore: ObservableObject {
         case .timeout: return SourceFetchError.timeout
         case .cancelled: return SourceFetchError.cancelled
         case .network(let message): return SourceFetchError.networkFailed(message)
+        }
+    }
+
+    /// 在后台线程解码书源 JSON（大批量导入时避免卡主线程）
+    private nonisolated static func decodeSources(_ text: String) async throws -> [BookSource] {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    continuation.resume(returning: try BookSource.decode(from: text))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 

@@ -2,30 +2,32 @@ import Foundation
 import CoreFoundation
 
 /// 订阅源本地存储（对应 legado rssSources 表，持久化于 Documents/rss_sources.json）
+///
+/// 与 BookSourceStore 相同：整类 @MainActor，@Published `sources` 只在主线程修改；
+/// 网络抓取为 nonisolated 静态方法，落盘走后台写入器。
+@MainActor
 final class SubscriptionSourceStore: ObservableObject {
     @Published private(set) var sources: [SubscriptionSource] = []
 
     private let fileURL: URL
+    private let writer: JSONFileWriter<[SubscriptionSource]>
 
     init() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         fileURL = documents.appendingPathComponent("rss_sources.json")
+        writer = JSONFileWriter(url: fileURL)
         load()
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([SubscriptionSource].self, from: data) else {
-            return
-        }
+        // 整文件解码失败时先备份原文件，避免下次保存覆盖
+        guard let decoded = JSONFileGuard.load([SubscriptionSource].self, from: fileURL) else { return }
         sources = decoded
     }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(sources) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        writer.scheduleImmediate(sources)
     }
 
     /// 导入 legado 订阅源 JSON（单对象、数组或 {"sourceUrls": [...]} 包装），按 sourceUrl 去重更新
@@ -53,13 +55,15 @@ final class SubscriptionSourceStore: ObservableObject {
         guard !imported.isEmpty else {
             throw RuleError.invalidSource("解析到内容但均缺少 sourceUrl 字段，不是有效订阅源")
         }
+        var merged = sources
         for source in imported {
-            if let index = sources.firstIndex(where: { $0.sourceUrl == source.sourceUrl }) {
-                sources[index] = source
+            if let index = merged.firstIndex(where: { $0.sourceUrl == source.sourceUrl }) {
+                merged[index] = source
             } else {
-                sources.append(source)
+                merged.append(source)
             }
         }
+        sources = merged
         persist()
         return imported.count
     }
@@ -77,7 +81,7 @@ final class SubscriptionSourceStore: ObservableObject {
     }
 
     /// 仅当输入为单行 http(s) 链接时返回 URL（避免把多行 JSON 误判为链接）
-    static func linkIfAny(_ text: String) -> URL? {
+    nonisolated static func linkIfAny(_ text: String) -> URL? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.contains("\n"), !trimmed.contains("\r") else { return nil }
         let lower = trimmed.lowercased()
@@ -86,7 +90,7 @@ final class SubscriptionSourceStore: ObservableObject {
     }
 
     /// 抓取远端文本（订阅源 JSON），复用统一网络层（移动端 UA + UTF-8/GB18030 解码）
-    static func fetchText(from url: URL) async throws -> String {
+    nonisolated static func fetchText(from url: URL) async throws -> String {
         do {
             return try await NetworkService.shared.fetchText(
                 from: url,

@@ -17,11 +17,14 @@ final class PagePositionStore {
 
     private var records: [String: Record] = [:]
     private let fileURL: URL
+    /// 每次翻页都会 save：防抖约 1s 合并为一次后台原子写，进入后台 / 终止时落盘
+    private let writer: JSONFileWriter<[String: Record]>
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         fileURL = docs.appendingPathComponent("page_position.json")
+        writer = JSONFileWriter(url: fileURL, delay: 1.0)
         load()
     }
 
@@ -34,20 +37,18 @@ final class PagePositionStore {
     /// 保存页位置（bookId 为空时不持久化，避免污染）
     func save(bookId: String?, chapter: Int, offset: Int) {
         guard let bookId, chapter >= 0, offset >= 0 else { return }
+        if let old = records[bookId], old.chapter == chapter, old.offset == offset { return }
         records[bookId] = Record(chapter: chapter, offset: offset)
         persist()
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([String: Record].self, from: data) else {
-            return
-        }
+        // 整文件解码失败时先备份原文件，避免下次保存覆盖全部阅读位置
+        guard let decoded = JSONFileGuard.load([String: Record].self, from: fileURL) else { return }
         records = decoded
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(records) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        writer.schedule(records)
     }
 }
