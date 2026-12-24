@@ -30,6 +30,9 @@ final class BookStore: ObservableObject {
     private let documentsDir: URL
     private let booksDir: URL
     private let fileURL: URL
+    /// 书架 JSON 写入器：后台编码 + 原子写；阅读进度这类高频改动约 1s 合并一次，
+    /// App 进入后台 / 终止时自动落盘
+    private let writer: JSONFileWriter<[Book]>
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -37,20 +40,25 @@ final class BookStore: ObservableObject {
         documentsDir = docs
         booksDir = docs.appendingPathComponent("Books", isDirectory: true)
         fileURL = docs.appendingPathComponent("bookshelf.json")
+        writer = JSONFileWriter(url: fileURL, delay: 1.0)
         try? FileManager.default.createDirectory(at: booksDir, withIntermediateDirectories: true)
         load()
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let arr = try? JSONDecoder().decode([Book].self, from: data) else { return }
+        // 整文件解码失败时先备份原文件（.corrupt-<时间戳>.bak），避免下次保存清空书架
+        guard let arr = JSONFileGuard.load([Book].self, from: fileURL) else { return }
         books = arr
     }
 
+    /// 结构性改动（增删书）：立即排队后台写入
     private func persist() {
-        if let data = try? JSONEncoder().encode(books) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        writer.scheduleImmediate(books)
+    }
+
+    /// 高频改动（阅读进度、封面地址）：防抖约 1s 合并写入
+    private func persistDebounced() {
+        writer.schedule(books)
     }
 
     /// 由相对路径还原完整文件 URL
@@ -272,7 +280,7 @@ final class BookStore: ObservableObject {
         guard books[i].lastChapterIndex != chapterIndex else { return }
         books[i].lastChapterIndex = chapterIndex
         books[i].lastReadAt = Date()
-        persist()
+        persistDebounced()
     }
 
     /// 回填封面远程地址（封面服务抓到网络封面后调用），便于下次直接复用、离线缓存
@@ -280,6 +288,6 @@ final class BookStore: ObservableObject {
         guard let i = books.firstIndex(where: { $0.id == bookID }) else { return }
         guard books[i].coverRemoteURL != url else { return }
         books[i].coverRemoteURL = url
-        persist()
+        persistDebounced()
     }
 }
