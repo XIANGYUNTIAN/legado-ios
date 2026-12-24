@@ -2,30 +2,35 @@ import SwiftUI
 
 // MARK: - 发现（底部 Tab）
 //
-// 参考小浣熊阅读的「发现」Tab：把所有配置了发现规则的书源集中在一处，
-// 点进去即复用 SourceExploreView 抓取该书源的发现页。
-// 只列出「启用 + 允许发现 + exploreUrl 可直接请求 + 有 ruleExplore」的书源；
-// exploreUrl 是 @js: / 多行 / 带 {{}} 的规则串暂不能直接发现，单独计数提示。
+// 对齐 legado 的发现页：列出所有「启用 + 允许发现 + 写了 exploreUrl + 有书籍列表规则」的书源，
+// 点书源卡片展开分类标签（legado ExploreKind），点分类进入分页书籍列表。
+// exploreUrl 支持 `分类::地址`（多行 / && 分隔）、JSON 数组、@js: / <js> 脚本三种写法，
+// 分类解析在后台线程执行并按书源缓存在内存中（ExploreService）。
 
 struct DiscoverView: View {
     @EnvironmentObject private var sourceStore: BookSourceStore
 
     @State private var query = ""
     @State private var selectedGroup: String? = nil
+    /// 已展开的书源（bookSourceUrl）
+    @State private var expanded: Set<String> = []
+    /// 已解析的分类（bookSourceUrl → 分类）
+    @State private var kindsBySource: [String: [ExploreKind]] = [:]
+    @State private var loadingSources: Set<String> = []
+    @State private var kindErrors: [String: String] = [:]
 
-    /// 可直接发现的书源
+    /// 可发现的书源
     private var exploreSources: [BookSource] {
         sourceStore.sources.filter { s in
-            s.enabled && s.enabledExplore && s.ruleExplore != nil && s.hasUsableExploreUrl
+            s.enabled && s.enabledExplore && s.hasUsableExploreUrl
         }
     }
 
-    /// 写了发现地址但暂不支持（JS / 模板型 exploreUrl）的书源数
+    /// 写了发现地址但缺少书籍列表规则（ruleExplore / ruleSearch 的 bookList 均为空）的书源数
     private var unsupportedCount: Int {
         sourceStore.sources.filter { s in
             let raw = s.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return s.enabled && s.enabledExplore && !raw.isEmpty
-                && !(s.ruleExplore != nil && s.hasUsableExploreUrl)
+            return s.enabled && s.enabledExplore && !raw.isEmpty && !s.hasExploreListRule
         }.count
     }
 
@@ -66,16 +71,11 @@ struct DiscoverView: View {
                 }
                 LazyVStack(spacing: LGDesign.Spacing.sm) {
                     ForEach(filtered) { source in
-                        NavigationLink {
-                            SourceExploreView(source: source)
-                        } label: {
-                            sourceCard(source)
-                        }
-                        .buttonStyle(.plain)
+                        sourceCard(source)
                     }
                 }
                 if unsupportedCount > 0 {
-                    Text("另有 \(unsupportedCount) 个书源的发现地址为 JS / 模板规则，暂不支持直接发现，可在「我的 › 书源管理」中查看详情。")
+                    Text("另有 \(unsupportedCount) 个书源写了发现地址但缺少书籍列表规则（ruleExplore / ruleSearch 的 bookList），无法发现，可在「我的 › 书源管理」中查看详情。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.top, LGDesign.Spacing.sm)
@@ -91,7 +91,7 @@ struct DiscoverView: View {
                 ContentUnavailableView(
                     "暂无可发现的书源",
                     systemImage: "safari",
-                    description: Text("导入带发现规则（exploreUrl + ruleExplore）的书源后，会在这里集中展示。可在「我的 › 导入书源」添加。")
+                    description: Text("导入带发现规则（exploreUrl）的书源后，会在这里集中展示。可在「我的 › 导入书源」添加。")
                 )
                 .allowsHitTesting(false)
             } else if filtered.isEmpty {
@@ -128,35 +128,123 @@ struct DiscoverView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 书源卡片
+    // MARK: - 书源卡片（可展开分类）
 
     private func sourceCard(_ source: BookSource) -> some View {
-        HStack(spacing: LGDesign.Spacing.md) {
-            Image(systemName: icon(for: source))
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(LGDesign.accent)
-                .frame(width: 36, height: 36)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(LGDesign.accent.opacity(0.12))
-                )
-            VStack(alignment: .leading, spacing: 3) {
-                Text(source.bookSourceName.isEmpty ? source.bookSourceUrl : source.bookSourceName)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(groupName(source))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        let id = source.bookSourceUrl
+        let isExpanded = expanded.contains(id)
+        return VStack(alignment: .leading, spacing: LGDesign.Spacing.md) {
+            Button {
+                toggle(source)
+            } label: {
+                HStack(spacing: LGDesign.Spacing.md) {
+                    Image(systemName: icon(for: source))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(LGDesign.accent)
+                        .frame(width: 36, height: 36)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(LGDesign.accent.opacity(0.12))
+                        )
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(source.bookSourceName.isEmpty ? source.bookSourceUrl : source.bookSourceName)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(groupName(source))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    LGTag(text: source.typeName)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 0)
-            LGTag(text: source.typeName)
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                expandedContent(source)
+            }
         }
         .lgCard()
+    }
+
+    @ViewBuilder
+    private func expandedContent(_ source: BookSource) -> some View {
+        let id = source.bookSourceUrl
+        if loadingSources.contains(id) && kindsBySource[id] == nil {
+            HStack {
+                Spacer()
+                ProgressView("正在解析分类…")
+                    .font(.footnote)
+                Spacer()
+            }
+        } else if let error = kindErrors[id], kindsBySource[id] == nil {
+            VStack(alignment: .leading, spacing: LGDesign.Spacing.sm) {
+                Text("分类解析失败：\(error)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+                Button("重试") { loadKinds(source, force: true) }
+                    .font(.footnote)
+            }
+        } else if let kinds = kindsBySource[id] {
+            if kinds.contains(where: \.isNavigable) {
+                ExploreKindGrid(source: source, kinds: kinds)
+            } else {
+                Text("没有解析出可用的分类")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: LGDesign.Spacing.lg) {
+                NavigationLink {
+                    SourceExploreView(source: source)
+                } label: {
+                    Label("单独打开", systemImage: "arrow.up.right.square")
+                }
+                Button {
+                    loadKinds(source, force: true)
+                } label: {
+                    Label("刷新分类", systemImage: "arrow.clockwise")
+                }
+                .disabled(loadingSources.contains(id))
+            }
+            .font(.caption)
+            .buttonStyle(.borderless)
+        }
+    }
+
+    private func toggle(_ source: BookSource) {
+        let id = source.bookSourceUrl
+        if expanded.contains(id) {
+            expanded.remove(id)
+        } else {
+            expanded.insert(id)
+            if kindsBySource[id] == nil {
+                loadKinds(source, force: false)
+            }
+        }
+    }
+
+    private func loadKinds(_ source: BookSource, force: Bool) {
+        let id = source.bookSourceUrl
+        guard !loadingSources.contains(id) else { return }
+        loadingSources.insert(id)
+        kindErrors[id] = nil
+        Task { @MainActor in
+            do {
+                let kinds = try await ExploreService.kinds(for: source, forceRefresh: force)
+                kindsBySource[id] = kinds
+            } catch {
+                kindErrors[id] = error.localizedDescription
+                if force { kindsBySource[id] = nil }
+            }
+            loadingSources.remove(id)
+        }
     }
 
     private func icon(for source: BookSource) -> String {

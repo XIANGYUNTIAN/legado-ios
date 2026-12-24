@@ -277,16 +277,24 @@ struct BookSource: Codable, Identifiable, Equatable {
         return t
     }
 
-    /// exploreUrl 是否为可直接请求的链接。
-    /// legado 的 exploreUrl 大量是 `@js:` / 多行 / 带 {{}} 的规则串，
-    /// 直接交给 URLSession 会抛 "unsupported URL"（打开已存书源即报错）。
+    /// 是否具备发现能力（legado 语义）。
+    /// exploreUrl 可以是多行 / `&&` 分隔的 `分类::地址`、JSON 数组 `[{title,url,style}]`，
+    /// 或返回这两者之一的 `@js:` / `<js>` 脚本；分类地址再交给 AnalyzeUrl（{{page}} / <a,b> / ,{选项}）。
+    /// 解析在 ExploreService 中进行，这里只要求「写了发现地址 + 有可用的书籍列表规则」：
+    /// ruleExplore.bookList 为空时按 legado 退回 ruleSearch。
+    /// （旧实现拒绝多行、{{}}、@js 与 `分类::url`，几乎过滤掉所有真实书源，审计 #24）
     var hasUsableExploreUrl: Bool {
         guard let raw = exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return false }
-        if raw.contains("\n") || raw.contains("{{") { return false }
-        let lower = raw.lowercased()
-        if lower.hasPrefix("@js:") || lower.hasPrefix("<js>") || lower.hasPrefix("@@") { return false }
-        return URLSanitizer.sanitize(raw) != nil
+        return hasExploreListRule
+    }
+
+    /// 发现用的书籍列表规则是否存在（ruleExplore.bookList，或退回 ruleSearch.bookList）
+    var hasExploreListRule: Bool {
+        let explore = ruleExplore?.bookList?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !explore.isEmpty { return true }
+        let search = ruleSearch?.bookList?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !search.isEmpty
     }
 
     /// 是否具备搜索能力（搜索地址 + 搜索规则容器）。
