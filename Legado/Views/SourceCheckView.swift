@@ -17,6 +17,8 @@ struct SourceCheckView: View {
     let sources: [BookSource]
     let onApplySelection: (Set<String>) -> Void
     let onDelete: (Set<String>) -> Void
+    /// 是否显示「返回列表并选中」：从「我的 › 书源校验」独立打开时没有可回填的列表，隐藏该按钮
+    let showsApplySelection: Bool
 
     @Environment(\.dismiss) private var dismiss
 
@@ -39,10 +41,12 @@ struct SourceCheckView: View {
     // 结构含 private @State 时合成 memberwise init 会是 private，必须显式声明
     init(sources: [BookSource],
          onApplySelection: @escaping (Set<String>) -> Void,
-         onDelete: @escaping (Set<String>) -> Void) {
+         onDelete: @escaping (Set<String>) -> Void,
+         showsApplySelection: Bool = true) {
         self.sources = sources
         self.onApplySelection = onApplySelection
         self.onDelete = onDelete
+        self.showsApplySelection = showsApplySelection
     }
 
     var body: some View {
@@ -170,16 +174,18 @@ struct SourceCheckView: View {
             }
             .font(.caption)
             HStack(spacing: 12) {
-                Button {
-                    onApplySelection(checked)
-                    stop()
-                    dismiss()
-                } label: {
-                    Text("返回列表并选中（\(checked.count)）")
-                        .frame(maxWidth: .infinity)
+                if showsApplySelection {
+                    Button {
+                        onApplySelection(checked)
+                        stop()
+                        dismiss()
+                    } label: {
+                        Text("返回列表并选中（\(checked.count)）")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(checked.isEmpty)
                 }
-                .buttonStyle(.bordered)
-                .disabled(checked.isEmpty)
                 Button {
                     deleteMode = .selected
                     showDeleteConfirm = true
