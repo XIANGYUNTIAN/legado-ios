@@ -17,9 +17,13 @@ struct SpeechPlayerBar: View {
                 Text(tts.chapterTitle(tts.chapterIndex))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if let remaining = tts.sleepRemaining {
-                    Label(Self.format(remaining), systemImage: "moon.zzz")
-                        .labelStyle(.titleAndIcon)
+                if let deadline = tts.sleepDeadline {
+                    // 倒计时只在这里按秒重绘（控制器只发布一次截止时间，不触发阅读页重算）
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Label(Self.format(deadline.timeIntervalSince(context.date)), systemImage: "moon.zzz")
+                            .labelStyle(.titleAndIcon)
+                            .monospacedDigit()
+                    }
                 }
                 if !tts.paragraphs.isEmpty {
                     Text("\(tts.paragraphIndex + 1)/\(tts.paragraphs.count)")
@@ -96,7 +100,7 @@ struct SpeechPlayerBar: View {
                         ForEach(timers, id: \.self) { minutes in
                             Button("\(minutes) 分钟") { tts.setSleepTimer(minutes: minutes) }
                         }
-                        if tts.sleepRemaining != nil {
+                        if tts.sleepDeadline != nil {
                             Button("取消定时", role: .destructive) { tts.setSleepTimer(minutes: nil) }
                         }
                     }
@@ -138,7 +142,7 @@ struct SpeechPlayerBar: View {
     }
 
     private static func format(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds)
+        let total = max(0, Int(seconds.rounded(.up)))
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

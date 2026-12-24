@@ -407,6 +407,8 @@ struct BookReaderView: View {
             }
             .onChange(of: tts.paragraphIndex) { _, _ in followSpeechInPagedMode() }
             .onChange(of: tts.paragraphs.count) { _, _ in followSpeechInPagedMode() }
+            // 长段落按字跟页：控制器节流发布段内朗读位置（不走 @Published，避免整页重算）
+            .onReceive(tts.speakingOffsetSubject) { offset in followSpeechInPagedMode(bodyOffset: offset) }
             .onChange(of: settings.pageMode) { _, mode in
                 if mode == .page {
                     // 滚动模式下跟踪到的位置先落盘（审计 #9），保证分页模式定位到同一章同一处
@@ -804,19 +806,21 @@ struct BookReaderView: View {
         }
     }
 
-    /// 分页模式听书：段落切换时把偏移交给 PagedReaderView 翻页
+    /// 分页 pageText 中章节标题头的长度（pageText = title + "\n\n" + body）
+    private func ttsHeaderLength(_ index: Int) -> Int {
+        guard settings.showChapterHeader, let title = chapters[safe: index]?.title, !title.isEmpty else { return 0 }
+        return (title as NSString).length + 2
+    }
+
+    /// 分页模式听书：把正在朗读的位置（精确到字）交给 PagedReaderView 翻页；同页不会重复翻
     @MainActor
-    private func followSpeechInPagedMode() {
+    private func followSpeechInPagedMode(bodyOffset: Int? = nil) {
         guard tts.isActive, settings.pageMode == .page, tts.chapterIndex == currentIndex else { return }
-        var header = 0
-        if settings.showChapterHeader, let title = chapters[safe: currentIndex]?.title, !title.isEmpty {
-            header = (title as NSString).length + 2   // pageText = title + "\n\n" + body
-        }
-        ttsFollowOffset = header + tts.currentOffset
+        ttsFollowOffset = ttsHeaderLength(currentIndex) + (bodyOffset ?? tts.speakingOffset)
         ttsFollowToken += 1
     }
 
-    /// 从当前章开始朗读；已在听书时再次点按即停止
+    /// 从当前阅读位置开始朗读（分页：当前页首字；滚动：章首）；已在听书时再次点按即停止
     @MainActor
     private func startListening() {
         if tts.isActive {
@@ -830,7 +834,12 @@ struct BookReaderView: View {
         tts.onChapterChange = { index in
             if index != currentIndex { goToChapter(index) }
         }
-        tts.start(chapter: currentIndex)
+        // 分页模式：当前页的章内偏移减去标题头 = 正文偏移；滚动模式无段落级可见位置，从章首读
+        var startOffset: Int? = nil
+        if settings.pageMode == .page {
+            startOffset = max(0, lastPageOffset - ttsHeaderLength(currentIndex))
+        }
+        tts.start(chapter: currentIndex, fromOffset: startOffset)
     }
 
     // MARK: - 章节目录

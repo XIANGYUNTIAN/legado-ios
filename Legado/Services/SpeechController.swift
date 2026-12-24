@@ -1,17 +1,20 @@
 import Foundation
+import Combine
 import AVFoundation
 import MediaPlayer
 
 /// 听书控制器（P2：系统朗读）
 ///
 /// - 正文按段落切分，逐段朗读，读完自动衔接下一章（参考小浣熊 / 六阅的听书流程）；
+/// - 可从当前阅读位置（章内字符偏移）开始朗读，长段落从页首字开始读；
 /// - 后台播放 + 锁屏 / 耳机线控（播放、暂停、上一章、下一章）+ 正在播放信息；
 /// - 语速（0.5×–2.0×）、音色、定时停止，设置持久化到 UserDefaults；
-/// - 来电等音频中断自动暂停。
+/// - 来电等音频中断自动暂停，中断结束且系统允许时自动恢复。
 @MainActor
 final class SpeechController: NSObject, ObservableObject {
     // MARK: 状态
     @Published private(set) var isActive = false
+    /// 播放意图（UI 显示用）：加载章节期间若用户想继续听，也为 true
     @Published private(set) var isPlaying = false
     @Published private(set) var isLoading = false
     @Published private(set) var chapterIndex = 0
@@ -21,7 +24,13 @@ final class SpeechController: NSObject, ObservableObject {
     private(set) var paragraphOffsets: [Int] = []
     /// paragraphs[0] 是否为额外注入的章节标题（正文本身不含）
     @Published private(set) var titleInjected = false
-    @Published private(set) var sleepRemaining: TimeInterval?
+    /// 定时停止的截止时间（只在设置 / 取消时发布一次；倒计时由 SpeechPlayerBar 用 TimelineView 自行渲染，
+    /// 避免每秒发布导致整个阅读页 body 重算）
+    @Published private(set) var sleepDeadline: Date?
+
+    /// 段内朗读进度（章内 UTF-16 偏移）。不走 @Published：按约 40 字节流发布，
+    /// 阅读器用 onReceive 跟页，不触发整页重算。
+    let speakingOffsetSubject = PassthroughSubject<Int, Never>()
 
     // MARK: 设置
     @Published var rateMultiplier: Double {
@@ -45,11 +54,30 @@ final class SpeechController: NSObject, ObservableObject {
     var onChapterChange: (Int) -> Void = { _ in }
 
     private let synthesizer = AVSpeechSynthesizer()
-    private var sleepDeadline: Date?
     private var sleepTimer: Timer?
-    /// 主动 stop / 切段时会收到 didCancel，用代号过滤掉过期回调
-    private var utteranceToken = 0
-    private var remoteCommandsInstalled = false
+    /// 章节加载代号：加载期间切章 / 停止后，过期的加载结果被丢弃
+    private var loadToken = 0
+    /// 用户的播放意图：暂停置 false。章节加载完成后只有为 true 才开读（#11）
+    private var wantsPlaying = false
+    /// 当前正在朗读的 utterance；didFinish / willSpeak 回调按对象身份比对，过滤过期回调（#12）
+    private var currentUtterance: AVSpeechUtterance?
+    /// 当前 utterance 在段内的起点（从页中间开始读、或改语速从读到处重读时 > 0）
+    private var utteranceBase = 0
+    /// 当前 utterance 已读到的位置（相对 utterance 字符串，UTF-16）
+    private var spokenLocation = 0
+    /// 最近一次发布的段内偏移（节流用）
+    private var lastPublishedOffset = Int.min
+    /// 首次加载时从段内该位置开始读（start(chapter:fromOffset:) 用）
+    private var pendingStartOffset: Int?
+    /// 音频中断开始时是否在播放（中断结束且 shouldResume 时恢复）
+    private var wasPlayingBeforeInterruption = false
+
+    /// 段内跟页节流：每前进约这么多个字发布一次
+    private static let followStride = 40
+
+    /// 锁屏 / 耳机线控全局只注册一次（多个阅读页实例共用），命令转发到当前活动的控制器
+    private static weak var activeController: SpeechController?
+    private static var remoteTargets: [(MPRemoteCommand, Any)] = []
 
     private enum Keys {
         static let rate = "tts.rateMultiplier"
@@ -57,8 +85,14 @@ final class SpeechController: NSObject, ObservableObject {
     }
 
     var currentParagraph: String { paragraphs[safe: paragraphIndex] ?? "" }
-    /// 当前段在章节正文中的 UTF-16 偏移（阅读器跟页用）
+    /// 当前段在章节正文中的 UTF-16 偏移
     var currentOffset: Int { paragraphOffsets[safe: paragraphIndex] ?? 0 }
+    /// 正在朗读的位置（章内 UTF-16 偏移，精确到字）：段起点 + 段内起读点 + 已读位置。
+    /// 注入的标题段不在正文中，固定为 0。
+    var speakingOffset: Int {
+        if titleInjected && paragraphIndex == 0 { return 0 }
+        return currentOffset + utteranceBase + spokenLocation
+    }
 
     override init() {
         let savedRate = UserDefaults.standard.double(forKey: Keys.rate)
@@ -84,9 +118,23 @@ final class SpeechController: NSObject, ObservableObject {
     // MARK: - 控制
 
     func start(chapter: Int) {
+        start(chapter: chapter, fromOffset: nil)
+    }
+
+    /// 从章内某个正文偏移（UTF-16，不含阅读器注入的章节标题头）开始朗读；nil / 0 为章首。
+    /// 选中「偏移落在其范围内」的段落，并从段内该字开始读（#10）。
+    func start(chapter: Int, fromOffset offset: Int?) {
         isActive = true
+        wantsPlaying = true
+        isPlaying = true
+        Self.activeController = self
         configureAudioSession()
-        installRemoteCommandsIfNeeded()
+        Self.installRemoteCommandsIfNeeded()
+        if let offset, offset > 0 {
+            pendingStartOffset = offset
+        } else {
+            pendingStartOffset = nil
+        }
         loadChapter(chapter, paragraph: 0)
     }
 
@@ -95,8 +143,9 @@ final class SpeechController: NSObject, ObservableObject {
     }
 
     func pause() {
-        guard isPlaying else { return }
-        if synthesizer.isSpeaking {
+        guard isActive, wantsPlaying || isPlaying else { return }
+        wantsPlaying = false
+        if synthesizer.isSpeaking && !synthesizer.isPaused {
             synthesizer.pauseSpeaking(at: .word)
         }
         isPlaying = false
@@ -105,24 +154,37 @@ final class SpeechController: NSObject, ObservableObject {
 
     func resume() {
         guard isActive else { return }
+        wantsPlaying = true
+        Self.activeController = self
         configureAudioSession()
-        if synthesizer.isPaused {
+        if synthesizer.isPaused, currentUtterance != nil {
             synthesizer.continueSpeaking()
             isPlaying = true
+        } else if isLoading || paragraphs.isEmpty {
+            // 章节还在加载：只记录意图，加载完成后开读
+            isPlaying = true
         } else {
-            speakCurrent()
+            // 加载期间暂停过（保留了段内起读点）或段尾间隙暂停：从记录的位置接着读
+            speakCurrent(from: utteranceBase + spokenLocation)
         }
         updateNowPlaying()
     }
 
     func stop() {
-        utteranceToken += 1
+        loadToken += 1
+        wantsPlaying = false
+        pendingStartOffset = nil
+        currentUtterance = nil
         synthesizer.stopSpeaking(at: .immediate)
         isPlaying = false
         isActive = false
         isLoading = false
         cancelSleepTimer()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        if Self.activeController === self || Self.activeController == nil {
+            Self.activeController = nil
+            Self.removeRemoteCommands()
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -154,55 +216,65 @@ final class SpeechController: NSObject, ObservableObject {
         loadChapter(chapterIndex - 1, paragraph: 0)
     }
 
-    /// 定时停止：minutes 为 nil 取消
+    /// 定时停止：minutes 为 nil 取消。只发布一次截止时间，到点由一次性 Timer 停止。
     func setSleepTimer(minutes: Int?) {
         cancelSleepTimer()
         guard let minutes, minutes > 0 else { return }
-        sleepDeadline = Date().addingTimeInterval(TimeInterval(minutes * 60))
-        sleepRemaining = TimeInterval(minutes * 60)
-        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tickSleepTimer() }
+        let interval = TimeInterval(minutes * 60)
+        sleepDeadline = Date().addingTimeInterval(interval)
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.sleepTimerFired() }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        sleepTimer = timer
     }
 
     // MARK: - 内部
 
-    private func tickSleepTimer() {
+    private func sleepTimerFired() {
         guard let deadline = sleepDeadline else { return }
-        let remaining = deadline.timeIntervalSinceNow
-        if remaining <= 0 {
+        if deadline.timeIntervalSinceNow <= 0.5 {
             stop()
         } else {
-            sleepRemaining = remaining
+            // Timer 提前触发（极少见）：按剩余时间补一次
+            let remaining = deadline.timeIntervalSinceNow
+            let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.sleepTimerFired() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            sleepTimer = timer
         }
     }
 
     private func cancelSleepTimer() {
         sleepTimer?.invalidate()
         sleepTimer = nil
-        sleepDeadline = nil
-        sleepRemaining = nil
+        if sleepDeadline != nil { sleepDeadline = nil }
     }
 
     private func loadChapter(_ index: Int, paragraph: Int) {
-        utteranceToken += 1
+        loadToken += 1
+        currentUtterance = nil
         synthesizer.stopSpeaking(at: .immediate)
         chapterIndex = index
         paragraphIndex = paragraph
         paragraphs = []
         paragraphOffsets = []
         titleInjected = false
+        utteranceBase = 0
+        spokenLocation = 0
         isLoading = true
         onChapterChange(index)
-        let token = utteranceToken
+        let token = loadToken
         Task { @MainActor in
             let text = await textProvider(index)
-            guard token == utteranceToken, isActive else { return }
+            guard token == loadToken, isActive else { return }
             isLoading = false
             let split = Self.splitParagraphsWithOffsets(text)
             let parts = split.map { $0.text }
             // 空章节 / 抓取失败：跳到下一章，避免卡住
             if parts.isEmpty || text.hasPrefix("加载失败") {
+                pendingStartOffset = nil
                 if index + 1 < chapterCount {
                     loadChapter(index + 1, paragraph: 0)
                 } else {
@@ -217,41 +289,104 @@ final class SpeechController: NSObject, ObservableObject {
             paragraphOffsets = inject ? [0] + offsets : offsets
             paragraphs = inject ? [title] + parts : parts
             paragraphIndex = min(paragraph, paragraphs.count - 1)
-            speakCurrent()
+
+            // 从阅读位置开始：找「范围包含该偏移」的段（最后一个起点 ≤ 偏移的正文段），段内从该字开始
+            var startBase = 0
+            if let startOffset = pendingStartOffset {
+                pendingStartOffset = nil
+                let firstBody = inject ? 1 : 0
+                var hit: Int?
+                for i in firstBody..<paragraphs.count where paragraphOffsets[i] <= startOffset {
+                    hit = i
+                }
+                if let hit {
+                    paragraphIndex = hit
+                    let intra = startOffset - paragraphOffsets[hit]
+                    let length = (paragraphs[hit] as NSString).length
+                    // 偏移落在段尾之后（段间空行 / 缩进）：从下一段开始
+                    if intra >= length {
+                        if hit + 1 < paragraphs.count {
+                            paragraphIndex = hit + 1
+                        }
+                    } else if intra > 0 {
+                        startBase = intra
+                    }
+                } else if inject {
+                    // 偏移在第一段正文之前：跳过注入标题，从正文首段读
+                    paragraphIndex = firstBody < paragraphs.count ? firstBody : 0
+                }
+            }
+
+            if wantsPlaying {
+                speakCurrent(from: startBase)
+            } else {
+                // 加载期间用户按了暂停：停在这里，恢复时从该段读（#11）
+                utteranceBase = startBase
+                spokenLocation = 0
+                isPlaying = false
+                updateNowPlaying()
+            }
         }
     }
 
-    private func speakCurrent() {
+    /// 朗读当前段；from 为段内起读位置（UTF-16）
+    private func speakCurrent(from base: Int = 0) {
         guard isActive, paragraphs.indices.contains(paragraphIndex) else { return }
-        utteranceToken += 1
+        let paragraph = paragraphs[paragraphIndex] as NSString
+        let safeBase = (base > 0 && base < paragraph.length) ? base : 0
+        // 段内起点对齐到完整字符（避免切开代理对）
+        let aligned = safeBase > 0 ? paragraph.rangeOfComposedCharacterSequence(at: safeBase).location : 0
+        let text = aligned > 0 ? paragraph.substring(from: aligned) : paragraphs[paragraphIndex]
+
+        wantsPlaying = true
+        currentUtterance = nil
         synthesizer.stopSpeaking(at: .immediate)
-        let utterance = AVSpeechUtterance(string: paragraphs[paragraphIndex])
-        let base = AVSpeechUtteranceDefaultSpeechRate
-        let scaled = base * Float(rateMultiplier)
-        utterance.rate = min(max(scaled, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+        let utterance = AVSpeechUtterance(string: text)
+        let rate = AVSpeechUtteranceDefaultSpeechRate * Float(rateMultiplier)
+        utterance.rate = min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         if let id = voiceIdentifier, let voice = AVSpeechSynthesisVoice(identifier: id) {
             utterance.voice = voice
         } else {
             utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
         }
         utterance.postUtteranceDelay = 0.05
-        currentToken = utteranceToken
+        utteranceBase = aligned
+        spokenLocation = 0
+        lastPublishedOffset = speakingOffset
+        currentUtterance = utterance
         synthesizer.speak(utterance)
         isPlaying = true
         updateNowPlaying()
     }
 
-    /// 当前正在朗读的段落代号（didFinish 回调比对用）
-    private var currentToken = 0
-
     private func restartCurrentParagraphIfPlaying() {
-        guard isActive, isPlaying else { return }
-        speakCurrent()
+        guard isActive, isPlaying, !isLoading else { return }
+        // 改语速 / 音色：从已读到处接着读，而不是回到段首
+        speakCurrent(from: utteranceBase + spokenLocation)
     }
 
-    fileprivate func utteranceFinished() {
-        guard isActive, isPlaying, currentToken == utteranceToken else { return }
-        nextParagraph()
+    fileprivate func utteranceFinished(_ ref: UtteranceRef) {
+        guard let current = currentUtterance, current === ref.utterance else { return }
+        currentUtterance = nil
+        guard isActive else { return }
+        if wantsPlaying {
+            nextParagraph()
+        } else if paragraphIndex + 1 < paragraphs.count {
+            // 段尾间隙里按了暂停：本段已读完，恢复时从下一段读
+            paragraphIndex += 1
+            utteranceBase = 0
+            spokenLocation = 0
+        }
+    }
+
+    fileprivate func willSpeak(_ ref: UtteranceRef, location: Int) {
+        guard let current = currentUtterance, current === ref.utterance else { return }
+        spokenLocation = location
+        let offset = speakingOffset
+        if abs(offset - lastPublishedOffset) >= Self.followStride {
+            lastPublishedOffset = offset
+            speakingOffsetSubject.send(offset)
+        }
     }
 
     /// 按行切段并记录每段起始 UTF-16 偏移；纯标点 / 空白段不朗读
@@ -282,47 +417,63 @@ final class SpeechController: NSObject, ObservableObject {
     @objc private func handleInterruption(_ note: Notification) {
         guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+        let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
         Task { @MainActor in
-            if type == .began { self.pause() }
+            switch type {
+            case .began:
+                self.wasPlayingBeforeInterruption = self.isActive && self.wantsPlaying
+                self.pause()
+            case .ended:
+                let resume = self.wasPlayingBeforeInterruption && shouldResume
+                self.wasPlayingBeforeInterruption = false
+                if resume, self.isActive { self.resume() }
+            @unknown default:
+                break
+            }
         }
     }
 
-    private func installRemoteCommandsIfNeeded() {
-        guard !remoteCommandsInstalled else { return }
-        remoteCommandsInstalled = true
+    // MARK: - 锁屏 / 线控
+
+    private static func installRemoteCommandsIfNeeded() {
+        guard remoteTargets.isEmpty else { return }
         let center = MPRemoteCommandCenter.shared()
-        center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.resume() }
-            return .success
+        func add(_ command: MPRemoteCommand, _ action: @escaping @MainActor (SpeechController) -> Void) {
+            command.isEnabled = true
+            let target = command.addTarget { _ in
+                Task { @MainActor in
+                    if let controller = SpeechController.activeController { action(controller) }
+                }
+                return .success
+            }
+            remoteTargets.append((command, target))
         }
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.pause() }
-            return .success
+        add(center.playCommand) { $0.resume() }
+        add(center.pauseCommand) { $0.pause() }
+        add(center.togglePlayPauseCommand) { $0.togglePlayPause() }
+        add(center.nextTrackCommand) { $0.nextChapter() }
+        add(center.previousTrackCommand) { $0.previousChapter() }
+    }
+
+    private static func removeRemoteCommands() {
+        for (command, target) in remoteTargets {
+            command.removeTarget(target)
         }
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.togglePlayPause() }
-            return .success
-        }
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.nextChapter() }
-            return .success
-        }
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.previousChapter() }
-            return .success
-        }
+        remoteTargets.removeAll()
     }
 
     private func updateNowPlaying() {
         guard isActive else { return }
+        // 不再把「段数」冒充秒数填进时长 / 已播放时间；用章节序号表示进度
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: chapterTitle(chapterIndex),
             MPMediaItemPropertyArtist: bookTitle,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
-        if !paragraphs.isEmpty {
-            info[MPMediaItemPropertyPlaybackDuration] = Double(paragraphs.count)
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(paragraphIndex)
+        if chapterCount > 0 {
+            info[MPNowPlayingInfoPropertyChapterNumber] = chapterIndex
+            info[MPNowPlayingInfoPropertyChapterCount] = chapterCount
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
@@ -332,8 +483,22 @@ final class SpeechController: NSObject, ObservableObject {
     }
 }
 
+/// 把 utterance 引用带回主线程做身份比对（=== 当前 utterance）
+private struct UtteranceRef: @unchecked Sendable {
+    let utterance: AVSpeechUtterance
+}
+
 extension SpeechController: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.utteranceFinished() }
+        let ref = UtteranceRef(utterance: utterance)
+        Task { @MainActor in self.utteranceFinished(ref) }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                                       willSpeakRangeOfSpeechString characterRange: NSRange,
+                                       utterance: AVSpeechUtterance) {
+        let ref = UtteranceRef(utterance: utterance)
+        let location = characterRange.location
+        Task { @MainActor in self.willSpeak(ref, location: location) }
     }
 }
