@@ -12,6 +12,8 @@ enum HtmlExtractor {
     case ownText
     case allText
     case textNodes
+    /// legado `all`：元素 outerHtml 原样（不删 script / style）
+    case all
     case href
     case src
     case srcset
@@ -33,6 +35,7 @@ enum HtmlExtractor {
         "all_text": .allText,
         "textnodes": .textNodes,
         "text_nodes": .textNodes,
+        "all": .all,
         "href": .href,
         "src": .src,
         "srcset": .srcset,
@@ -75,27 +78,32 @@ enum CssTranslateError: LocalizedError {
 
 // MARK: - 翻译结果
 
-/// legado CSS 规则 → SwiftSoup 可执行选择器链 + 段级后处理 + 抽取器。
+/// legado 默认（JSoup）规则 → SwiftSoup 可执行选择器链 + 段级索引 + 抽取器。
 ///
-/// legado 规则段按 `@` 切分，每段是一个选择器（可带索引/排除/范围后缀），
-/// 最后一段可能是抽取器关键字或属性名。段与段之间是「在上一步结果内选择」的链式语义。
+/// legado 规则段按 `@` 切分（括号 / 引号内的 `@` 不切），每段是一个选择器（可带索引后缀），
+/// 最后一段可能是抽取器关键字或属性名。段与段之间是「对上一步每个元素分别选择」的链式语义。
 struct CssTranslation {
     struct Segment {
-        /// SwiftSoup 选择器；空串表示无选择器（仅后处理，如 `children[0]` 或前导空段）
+        /// SwiftSoup 选择器；空串表示无选择器（保留当前元素集，仅做索引）
         var selector: String = ""
-        /// 段级后处理（按顺序应用）
-        var ops: [PostOp] = []
+        /// legado `children`：取每个元素的直接子元素
+        var childrenOnly = false
+        /// 段级索引（legado `.N` / `!N` / `[N]` / `[a:b:c]` / `[!N,M]`）
+        var index: IndexSpec?
     }
 
-    enum PostOp {
-        /// 取第 n 个（负索引从末尾计）
-        case take(Int)
-        /// 排除第 n 个（负索引从末尾计）
-        case exclude(Int)
-        /// `[a:b]` 范围切片；a > b 时按倒序（覆盖 legado `[-1:0]` 倒序取法）
-        case range(Int, Int)
-        /// `children[n]`：取当前元素集的子元素第 n 个
-        case children(Int)
+    /// 索引规格（对应 legado AnalyzeByJSoup.ElementsSingle 的 indexDefault / indexs / split）
+    struct IndexSpec {
+        /// true = 排除这些位置（`!` 写法），false = 只取这些位置
+        var exclude = false
+        var items: [IndexItem] = []
+    }
+
+    enum IndexItem {
+        /// 单个位置（负数从末尾计）
+        case index(Int)
+        /// 区间 start:end:step（缺省端点为 nil；step 可为负，按 legado 规则归一）
+        case range(Int?, Int?, Int)
     }
 
     var segments: [Segment] = []
@@ -104,43 +112,56 @@ struct CssTranslation {
     var hasExplicitExtractor = false
     /// 是否只有抽取器、没有任何选择器（如 `@text` / `text` / `@onclick`）
     var isExtractorOnly: Bool {
-        segments.allSatisfy { $0.selector.isEmpty && $0.ops.isEmpty } && hasExplicitExtractor
+        segments.allSatisfy { $0.selector.isEmpty && !$0.childrenOnly && $0.index == nil } && hasExplicitExtractor
     }
 }
 
 // MARK: - 翻译器
 
+/// legado AnalyzeByJSoup 的 iOS 复刻。
+///
+/// 2026-12 对齐（参考小浣熊阅读 HTMLRuleEvaluator 与 legado AnalyzeByJSoup.findIndexSet）：
+/// - 索引新写法 `li[0]` / `li[-1]` / `li[1,3]` / `li[1:5]` / `li[1:5:2]` / `li[!0]` / `li[1:]`；
+/// - 索引旧写法 `tag.li.0` / `tag.li.-1` / `tag.li.0:2:4`（多个位置）/ `tag.li!0:1`（排除多个）；
+/// - 索引按「每个父元素」分别应用（legado getElements 对上一步每个元素单独 getElementsSingle）；
+/// - 前缀 `children` / `class.` / `tag.` / `id.` / `text.`（含本文元素 → `:containsOwn`）；
+/// - `@css:` 前缀为纯 CSS：容器整串 select，字段按最后一个 `@` 切出抽取器（不做 legado 索引解析）。
 enum LegadoCssTranslator {
-
-    // MARK: 段内后缀识别
-
-    /// `.N` / `.-N` 索引后缀
-    private static let indexSuffix = try? NSRegularExpression(
-        pattern: "^(.*)\\.(-?\\d+)$", options: []
-    )
-    /// `!N` / `!-N` 排除后缀
-    private static let excludeSuffix = try? NSRegularExpression(
-        pattern: "^(.*)!(-?\\d+)$", options: []
-    )
-    /// `[a:b]` 范围后缀（a、b 可为负；与 CSS 属性选择器 `[attr]` 按「含冒号」区分）
-    private static let rangeSuffix = try? NSRegularExpression(
-        pattern: "^(.*)\\[(-?\\d+):(-?\\d+)\\]$", options: []
-    )
-    /// `children[N]`
-    private static let childrenSuffix = try? NSRegularExpression(
-        pattern: "^children\\[(-?\\d+)\\]$", options: []
-    )
 
     // MARK: 入口
 
-    /// 翻译 legado CSS 规则体（已剥掉 `@css:` / `@@` 前缀）。
-    /// - Parameter forElements: 容器规则（bookList / chapterList）——纯选择器链，无抽取器语义。
-    static func translate(_ body: String, forElements: Bool = false) throws -> CssTranslation {
+    /// 翻译 legado 规则体（已剥掉 `@css:` / `@@` 前缀）。
+    /// - Parameters:
+    ///   - forElements: 容器规则（bookList / chapterList）——纯选择器链，无抽取器语义。
+    ///   - pureCss: 原规则带 `@css:` 前缀（legado isCss）——选择器按标准 CSS 原样执行。
+    static func translate(_ body: String, forElements: Bool = false, pureCss: Bool = false) throws -> CssTranslation {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { throw CssTranslateError.emptyRule }
 
         var result = CssTranslation()
-        let parts = trimmed.components(separatedBy: "@")
+
+        if pureCss {
+            // legado isCss：容器 → temp.select(整串)；字段 → lastIndexOf('@') 切出抽取器
+            if forElements {
+                result.segments = [CssTranslation.Segment(selector: trimmed)]
+                return result
+            }
+            if let at = trimmed.lastIndex(of: "@") {
+                let selector = String(trimmed[..<at]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let last = String(trimmed[trimmed.index(after: at)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let extractor = parseExtractorSegment(last) {
+                    if !selector.isEmpty { result.segments = [CssTranslation.Segment(selector: selector)] }
+                    result.extractor = extractor
+                    result.hasExplicitExtractor = true
+                    return result
+                }
+            }
+            result.segments = [CssTranslation.Segment(selector: trimmed)]
+            return result
+        }
+
+        // `@` 平衡切分：`a[href*=@]`、`:contains(@)` 中的 @ 不切（对应 RuleAnalyzer.splitRule("@")）
+        let parts = RuleSplitter.splitBalanced(trimmed, by: "@")
 
         for (index, rawPart) in parts.enumerated() {
             let part = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -150,7 +171,7 @@ enum LegadoCssTranslator {
 
             // 容器规则：所有段都是选择器
             if forElements {
-                result.segments.append(try parseSelectorSegment(part))
+                result.segments.append(parseSelectorSegment(part))
                 continue
             }
 
@@ -160,7 +181,7 @@ enum LegadoCssTranslator {
                 result.hasExplicitExtractor = true
                 continue
             }
-            result.segments.append(try parseSelectorSegment(part))
+            result.segments.append(parseSelectorSegment(part))
         }
 
         if result.segments.isEmpty && !result.hasExplicitExtractor {
@@ -191,74 +212,156 @@ enum LegadoCssTranslator {
     private static func parseExtractorSegment(_ part: String) -> HtmlExtractor? {
         if let keyword = HtmlExtractor.keyword(part) { return keyword }
         // 属性名形态：仅 [A-Za-z0-9_-]，且不含选择器特征字符（避免把 `.foo`、`#x`、`tag.a` 当属性）
+        // `abs:href` 形态（Jsoup 绝对地址取值）也按属性处理
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
-        if part.rangeOfCharacter(from: allowed.inverted) == nil, !part.isEmpty {
+        let name = part.lowercased().hasPrefix("abs:") ? String(part.dropFirst(4)) : part
+        if name.rangeOfCharacter(from: allowed.inverted) == nil, !name.isEmpty {
             return .attr(part)
         }
         return nil
     }
 
-    /// 选择器段解析：剥离 `children[N]` / `[a:b]` / `!N` / `.N` 后缀，翻译 `tag./class./id.` 前缀。
-    private static func parseSelectorSegment(_ part: String) throws -> CssTranslation.Segment {
+    /// 选择器段解析：先剥离索引后缀（legado findIndexSet），再翻译 `children` / `class.` / `tag.` / `id.` / `text.` 前缀。
+    static func parseSelectorSegment(_ part: String) -> CssTranslation.Segment {
         var segment = CssTranslation.Segment()
-        var base = part
+        let parsed = splitIndex(part)
+        var base = parsed.0
+        segment.index = parsed.1
 
-        // children[N]：整段即 children 后缀，无选择器
-        if let m = childrenSuffix?.firstMatch(in: base, range: NSRange(base.startIndex..., in: base)),
-           let n = Int((base as NSString).substring(with: m.range(at: 1))) {
-            segment.ops.append(.children(n))
-            return segment
-        }
-
-        // [a:b] 范围
-        if let m = rangeSuffix?.firstMatch(in: base, range: NSRange(base.startIndex..., in: base)) {
-            let ns = base as NSString
-            let a = Int(ns.substring(with: m.range(at: 2))) ?? 0
-            let b = Int(ns.substring(with: m.range(at: 3))) ?? 0
-            segment.ops.append(.range(a, b))
-            base = ns.substring(with: m.range(at: 1))
-        }
-
-        // !N 排除
-        if let m = excludeSuffix?.firstMatch(in: base, range: NSRange(base.startIndex..., in: base)) {
-            let ns = base as NSString
-            if let n = Int(ns.substring(with: m.range(at: 2))) {
-                segment.ops.append(.exclude(n))
-                base = ns.substring(with: m.range(at: 1))
-            }
-        }
-
-        // .N 索引
-        if let m = indexSuffix?.firstMatch(in: base, range: NSRange(base.startIndex..., in: base)) {
-            let ns = base as NSString
-            let head = ns.substring(with: m.range(at: 1))
-            // 头为空（规则以 ".N" 开头）时不当索引，避免误伤 `.foo` 之类
-            if !head.isEmpty, let n = Int(ns.substring(with: m.range(at: 2))) {
-                segment.ops.append(.take(n))
-                base = head
-            }
-        }
-
-        // 后缀剥离后可能残留尾点（legado 写法 `tag.p.!-1` 剥离 `!-1` 后剩 `tag.p.`），清理解法
+        // 后缀剥离后可能残留尾点（legado 写法 `tag.p.!-1` 剥离 `!-1` 后剩 `tag.p.`）
         while base.hasSuffix(".") {
             base = String(base.dropLast())
         }
+        base = base.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        if base.isEmpty {
+            // 纯索引段（如 `[0]`、`.1`）：对当前元素集取位置
+            return segment
+        }
+        if base == "children" {
+            segment.childrenOnly = true
+            return segment
+        }
         segment.selector = translateSelector(base)
         return segment
     }
 
-    /// legado 记法 → 标准 CSS：
-    /// - `tag.a` → `a`；`class.foo` → `.foo`；`id.bar` → `#bar`
+    /// 剥离段尾索引，返回（选择器部分，索引规格）。无索引时规格为 nil。
+    ///
+    /// 新写法 `[...]`：方括号内只含 `!-0123456789:, ` 才视为索引（`[data-id]` / `[href=1]` 等属性选择器不受影响）；
+    /// 旧写法：自尾部逆向读取「数字 / 负号 / `:`」直到遇到 `.` 或 `!`（legado findIndexSet 原本写法）。
+    static func splitIndex(_ raw: String) -> (String, CssTranslation.IndexSpec?) {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return (value, nil) }
+
+        // ① 新写法 [index...]
+        if value.hasSuffix("]"), let open = value.lastIndex(of: "[") {
+            var content = String(value[value.index(after: open)..<value.index(before: value.endIndex)])
+                .trimmingCharacters(in: .whitespaces)
+            let allowed = CharacterSet(charactersIn: "!-0123456789:, ")
+            if !content.isEmpty, content.rangeOfCharacter(from: allowed.inverted) == nil,
+               content.rangeOfCharacter(from: CharacterSet.decimalDigits) != nil || content.contains(":") {
+                var spec = CssTranslation.IndexSpec()
+                if content.hasPrefix("!") {
+                    spec.exclude = true
+                    content.removeFirst()
+                }
+                var valid = true
+                for piece in content.split(separator: ",", omittingEmptySubsequences: true) {
+                    if let item = parseIndexItem(String(piece)) {
+                        spec.items.append(item)
+                    } else {
+                        valid = false
+                        break
+                    }
+                }
+                if valid, !spec.items.isEmpty {
+                    let head = String(value[..<open])
+                    return (head, spec)
+                }
+            }
+        }
+
+        // ② 旧写法：`.N` / `!N` / `.N:M:K` / `!N:M`（逆向扫描，与 legado 一致）
+        let chars = Array(value)
+        var cursor = chars.count - 1
+        var digits = ""
+        var negative = false
+        var collected: [Int] = []
+        while cursor >= 0 {
+            let c = chars[cursor]
+            if c == " " { cursor -= 1; continue }
+            if c.isASCII, c.isNumber {
+                digits = String(c) + digits
+            } else if c == "-" {
+                negative = true
+            } else if c == "!" || c == "." || c == ":" {
+                guard let number = Int(digits) else { break }
+                collected.append(negative ? -number : number)
+                if c != ":" {
+                    // legado indexDefault 逆序压入，取用时再逆回原顺序
+                    let spec = CssTranslation.IndexSpec(
+                        exclude: c == "!",
+                        items: collected.reversed().map { .index($0) }
+                    )
+                    return (String(chars[0..<cursor]), spec)
+                }
+                digits = ""
+                negative = false
+            } else {
+                break
+            }
+            cursor -= 1
+        }
+        return (value, nil)
+    }
+
+    /// `N` / `a:b` / `a:b:c`（端点可省略）→ IndexItem
+    private static func parseIndexItem(_ source: String) -> CssTranslation.IndexItem? {
+        let values = source.split(separator: ":", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        if values.count == 1 {
+            guard let index = Int(values[0]) else { return nil }
+            return .index(index)
+        }
+        guard (2...3).contains(values.count) else { return nil }
+        if !values[0].isEmpty && Int(values[0]) == nil { return nil }
+        if !values[1].isEmpty && Int(values[1]) == nil { return nil }
+        let start = values[0].isEmpty ? nil : Int(values[0])
+        let end = values[1].isEmpty ? nil : Int(values[1])
+        let step = values.count == 3 ? (Int(values[2]) ?? 1) : 1
+        return .range(start, end, step == 0 ? 1 : step)
+    }
+
+    /// legado 记法 → 标准 CSS（对应 getElementsSingle 的 `rules = beforeRule.split(".")` 分支）：
+    /// - `tag.a` → `a`；`id.bar` → `[id="bar"]`（容忍 id 含特殊字符）
+    /// - `class.foo` → `.foo`；`class.a b` → `.a.b`（Jsoup getElementsByClass 对多类名的近似，参考小浣熊）
+    /// - `text.下一页` → `:containsOwn(下一页)`（Jsoup getElementsContainingOwnText）
     /// - 其余（`.foo`、`#x`、`a[data-bid]`、`.a li b`）原样透传
     private static func translateSelector(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        func secondPart(_ prefixLength: Int) -> String {
+            // legado 只取 split(".") 的第二段
+            let rest = String(s.dropFirst(prefixLength))
+            return rest.components(separatedBy: ".").first ?? rest
+        }
         if s.hasPrefix("tag.") {
-            s = String(s.dropFirst(4))
-        } else if s.hasPrefix("class.") {
-            s = "." + String(s.dropFirst(6))
-        } else if s.hasPrefix("id.") {
-            s = "#" + String(s.dropFirst(3))
+            return secondPart(4)
+        }
+        if s.hasPrefix("class.") {
+            let tokens = secondPart(6).split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .map(String.init).filter { !$0.isEmpty }
+            guard !tokens.isEmpty else { return s }
+            return tokens.map { "." + $0 }.joined()
+        }
+        if s.hasPrefix("id.") {
+            let id = secondPart(3).replacingOccurrences(of: "\"", with: "\\\"")
+            return "[id=\"\(id)\"]"
+        }
+        if s.hasPrefix("text.") {
+            // text. 的值可能含 `.`（如「下一页.」），整段保留
+            let text = String(s.dropFirst(5))
+            return ":containsOwn(\(text))"
         }
         return s
     }
@@ -271,66 +374,82 @@ enum LegadoCssTranslator {
         var current: [Element] = [root]
         for segment in translation.segments {
             var next: [Element] = []
-            if segment.selector.isEmpty {
-                next = current
-            } else {
-                for element in current {
+            for element in current {
+                // 每个父元素单独选择 + 单独索引（legado 语义：`class.list@tag.li.0` 取每个 list 的首个 li）
+                var selected: [Element]
+                if segment.childrenOnly {
+                    selected = Array(element.children())
+                } else if segment.selector.isEmpty {
+                    selected = [element]
+                } else {
                     // SwiftSoup select 抛异常时返回空（与现有调用点一致）
-                    guard let selected = try? element.select(segment.selector) else { continue }
-                    next.append(contentsOf: Array(selected))
+                    selected = (try? element.select(segment.selector)).map { Array($0) } ?? []
                 }
+                if let index = segment.index {
+                    selected = apply(index, to: selected)
+                }
+                next.append(contentsOf: selected)
             }
-            // 去重保序（跨段选择可能重复命中同一节点）
+            // 去重保序（跨父元素选择可能重复命中同一节点）
             var seen = Set<ObjectIdentifier>()
             var unique: [Element] = []
             for element in next where seen.insert(ObjectIdentifier(element)).inserted {
                 unique.append(element)
             }
             current = unique
-            for op in segment.ops {
-                current = apply(op, to: current)
-            }
             if current.isEmpty { return [] }
         }
         return current
     }
 
-    /// 段级后处理
-    static func apply(_ op: CssTranslation.PostOp, to elements: [Element]) -> [Element] {
-        switch op {
-        case .take(let n):
-            guard !elements.isEmpty else { return [] }
-            let index = n >= 0 ? n : elements.count + n
-            return elements.indices.contains(index) ? [elements[index]] : []
-        case .exclude(let n):
-            guard !elements.isEmpty else { return [] }
-            let index = n >= 0 ? n : elements.count + n
-            guard elements.indices.contains(index) else { return elements }
-            var result = elements
-            result.remove(at: index)
-            return result
-        case .range(let a, let b):
-            guard !elements.isEmpty else { return [] }
-            let start = a >= 0 ? a : elements.count + a
-            let end = b >= 0 ? b : elements.count + b
-            guard start >= 0, start < elements.count, end >= 0, end < elements.count else { return [] }
-            if start <= end {
-                return Array(elements[start...end])
-            }
-            // a > b：倒序（legado `[-1:0]` 取法）
-            return Array(elements[end...start].reversed())
-        case .children(let n):
-            guard !elements.isEmpty else { return [] }
-            var result: [Element] = []
-            for element in elements {
-                let children = Array(element.children())
-                guard !children.isEmpty else { continue }
-                let index = n >= 0 ? n : children.count + n
-                if children.indices.contains(index) {
-                    result.append(children[index])
+    /// 应用索引规格（对应 legado getElementsSingle 尾部的 indexSet 计算；区间越界钳制规则与 legado 一致）
+    static func apply(_ spec: CssTranslation.IndexSpec, to elements: [Element]) -> [Element] {
+        guard !spec.items.isEmpty, !elements.isEmpty else { return spec.exclude ? elements : [] }
+        let count = elements.count
+        var indexes: [Int] = []
+        func append(_ index: Int) {
+            let resolved = index < 0 ? count + index : index
+            if resolved >= 0, resolved < count, !indexes.contains(resolved) { indexes.append(resolved) }
+        }
+        for item in spec.items {
+            switch item {
+            case .index(let index):
+                append(index)
+            case .range(let rawStart, let rawEnd, let rawStep):
+                var start = rawStart ?? 0
+                var end = rawEnd ?? (count - 1)
+                if start < 0 { start += count }
+                if end < 0 { end += count }
+                if (start < 0 && end < 0) || (start >= count && end >= count) { continue }
+                start = min(max(start, 0), count - 1)
+                end = min(max(end, 0), count - 1)
+                if start == end || rawStep >= count {
+                    append(start)
+                    continue
+                }
+                let normalized: Int
+                if rawStep > 0 {
+                    normalized = rawStep
+                } else if -rawStep < count {
+                    normalized = rawStep + count
+                } else {
+                    normalized = 1
+                }
+                let step = max(normalized, 1)
+                if end > start {
+                    var cursor = start
+                    while cursor <= end { append(cursor); cursor += step }
+                } else {
+                    // a > b：倒序（legado `[-1:0]` 取法）
+                    var cursor = start
+                    while cursor >= end { append(cursor); cursor -= step }
                 }
             }
-            return result
         }
+        if spec.exclude {
+            let excluded = Set(indexes)
+            return elements.enumerated().compactMap { excluded.contains($0.offset) ? nil : $0.element }
+        }
+        return indexes.map { elements[$0] }
     }
 }

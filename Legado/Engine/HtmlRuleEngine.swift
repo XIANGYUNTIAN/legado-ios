@@ -456,19 +456,40 @@ final class HtmlRuleEngine {
     /// 字段规则求值（整页）：选择器链 + 抽取器，返回字符串列表（无命中返回空数组）。
     func evaluateCss(_ body: String, rootHTML: String) throws -> [String] {
         let document = try XPathEvaluator.parseHTML(rootHTML)
-        return try Self.evaluateFieldRule(Self.stripCssPrefix(body), root: document)
+        // 保留 `@css:` 前缀交给 evaluateFieldRule 判断纯 CSS 模式
+        return try Self.evaluateFieldRule(body, root: document)
     }
 
     /// 容器规则求值（整页）：返回元素列表（bookList / chapterList 用）。
     /// 规则可为 `@css:` / `@@` 前缀或裸 legado 选择器链，支持 && / || / %% 组合子。
     func elements(_ legadoRule: String, rootHTML: String) throws -> [Element] {
-        let body = Self.stripCssPrefix(legadoRule)
         let document = try XPathEvaluator.parseHTML(rootHTML)
+        if Self.isPureCss(legadoRule) {
+            // legado isCss：`@css:` 容器规则整串交给 select（不做 && / @ / 索引解析）
+            return try Self.selectPureCss(Self.stripCssPrefix(legadoRule), root: document)
+        }
+        let body = Self.stripCssPrefix(legadoRule)
         return try evaluateElementsChain(body, root: document)
+    }
+
+    /// 是否为 `@css:` 前缀（legado 纯 CSS 模式；`@@` 仍是 legado 默认语法）
+    static func isPureCss(_ rule: String) -> Bool {
+        rule.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("@css:")
+    }
+
+    private static func selectPureCss(_ selector: String, root: Element) throws -> [Element] {
+        do {
+            return Array(try root.select(selector))
+        } catch {
+            throw CssRuleError.selectError(selector)
+        }
     }
 
     /// 容器规则求值（元素内）：在指定元素的后代中按规则选元素。
     func elements(_ legadoRule: String, in element: Element) throws -> [Element] {
+        if Self.isPureCss(legadoRule) {
+            return try Self.selectPureCss(Self.stripCssPrefix(legadoRule), root: element)
+        }
         let body = Self.stripCssPrefix(legadoRule)
         return try evaluateElementsChain(body, root: element)
     }
@@ -554,20 +575,44 @@ final class HtmlRuleEngine {
 
     /// 字段规则求值（以 root 为上下文）：选择器链 + 抽取器。
     /// root 可以是 Document（整页）或 Element（per-element）。
+    ///
+    /// 对齐 legado AnalyzeByJSoup.getResultLast：
+    /// - `html` / `all` 把命中元素的 outerHtml 合并为一个值（`html` 去掉 script / style）；
+    /// - 属性取值去空白、去重（`tag.img@src` 不会因重复图片地址产生重复行）。
     static func evaluateFieldRule(_ rule: String, root: Element) throws -> [String] {
+        let pureCss = rule.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("@css:")
         let body = stripCssPrefix(rule)
-        let translation = try LegadoCssTranslator.translate(body, forElements: false)
+        let translation = try LegadoCssTranslator.translate(body, forElements: false, pureCss: pureCss)
+        let elements: [Element]
         if translation.isExtractorOnly {
-            let value = Self.value(for: root, extractor: translation.extractor)
-            return value.isEmpty ? [] : [value]
+            elements = [root]
+        } else {
+            elements = try LegadoCssTranslator.elements(translation, root: root)
         }
-        let elements = try LegadoCssTranslator.elements(translation, root: root)
-        var output: [String] = []
-        for element in elements {
-            let value = Self.value(for: element, extractor: translation.extractor)
-            if !value.isEmpty { output.append(value) }
+        switch translation.extractor {
+        case .html, .all:
+            let joined = elements.map { Self.value(for: $0, extractor: translation.extractor) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            return joined.isEmpty ? [] : [joined]
+        case .attr, .href, .src, .srcset, .dataSrc, .alt, .title:
+            var seen = Set<String>()
+            var output: [String] = []
+            for element in elements {
+                let value = Self.value(for: element, extractor: translation.extractor)
+                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      seen.insert(value).inserted else { continue }
+                output.append(value)
+            }
+            return output
+        default:
+            var output: [String] = []
+            for element in elements {
+                let value = Self.value(for: element, extractor: translation.extractor)
+                if !value.isEmpty { output.append(value) }
+            }
+            return output
         }
-        return output
     }
 
     // MARK: XPath
@@ -589,15 +634,22 @@ final class HtmlRuleEngine {
         case .text:
             return (try? element.text()) ?? ""
         case .html:
+            // legado：`elements.select("script").remove(); elements.select("style").remove()`
+            // 这里在文本层面剔除，避免修改共享的 DOM 树（per-element 元素被多个字段复用）
+            return stripScriptAndStyle((try? element.outerHtml()) ?? "")
+        case .all:
             return (try? element.outerHtml()) ?? ""
         case .ownText:
             return element.ownText()
         case .allText:
             return (try? element.text()) ?? ""
         case .textNodes:
-            var texts: [String] = []
-            collectTextNodes(element, into: &texts)
-            return texts.joined(separator: "\n")
+            // legado：只取元素的**直接**文本子节点，逐个 trim 后去空、以换行连接
+            // （旧实现递归收集子孙文本，会把嵌套广告 div 的文字混进正文）
+            return element.textNodes()
+                .map { $0.text().trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
         case .href:
             return (try? element.attr("href")) ?? ""
         case .src:
@@ -621,18 +673,13 @@ final class HtmlRuleEngine {
         }
     }
 
-    /// 递归收集所有子孙文本节点（对应 legado @textNodes）
-    private static func collectTextNodes(_ element: Element, into output: inout [String]) {
-        for node in element.getChildNodes() {
-            if let textNode = node as? TextNode {
-                let text = textNode.getWholeText()
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    output.append(text)
-                }
-            } else if let child = node as? Element {
-                collectTextNodes(child, into: &output)
-            }
-        }
+    /// 剔除 `<script>…</script>` 与 `<style>…</style>` 块（legado `@html` 语义）
+    static func stripScriptAndStyle(_ html: String) -> String {
+        guard html.range(of: "<script", options: .caseInsensitive) != nil
+                || html.range(of: "<style", options: .caseInsensitive) != nil else { return html }
+        return html
+            .replacingOccurrences(of: #"(?is)<script\b[^>]*>.*?</script>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?is)<style\b[^>]*>.*?</style>"#, with: "", options: .regularExpression)
     }
 
     // MARK: 逐元素字段提取

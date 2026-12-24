@@ -53,8 +53,8 @@ enum RuleSplitter {
             let token = String(rule[range])
             rule.removeSubrange(range)
             let json = String(token.dropFirst(5))
-            guard let data = json.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) else {
+            // legado 用 GSON 宽松解析：`@put:{bid:"@text"}` / 单引号写法同样合法
+            guard let object = lenientJSONObject(json) else {
                 continue
             }
             if let dict = object as? [String: String] {
@@ -70,5 +70,31 @@ enum RuleSplitter {
             if guardCount > 50 { break }
         }
         return result
+    }
+
+    /// 宽松 JSON 对象解析（对应 legado GSON lenient）：
+    /// 先按标准 JSON；失败则把单引号换成双引号、给未加引号的键补引号后重试。
+    static func lenientJSONObject(_ text: String) -> [String: Any]? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        func parse(_ s: String) -> [String: Any]? {
+            guard let data = s.data(using: .utf8) else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? [String: Any]
+        }
+        if let object = parse(trimmed) { return object }
+        var converted = trimmed
+        if !converted.contains("\"") {
+            converted = converted.replacingOccurrences(of: "'", with: "\"")
+        }
+        if let object = parse(converted) { return object }
+        // 未加引号的键：`{a:1, b_c:"x"}` → `{"a":1, "b_c":"x"}`
+        let quotedKeys = converted.replacingOccurrences(
+            of: #"([\{,]\s*)([A-Za-z_$][A-Za-z0-9_$\-]*)\s*:"#,
+            with: "$1\"$2\":",
+            options: .regularExpression
+        )
+        if let object = parse(quotedKeys) { return object }
+        // 单引号值 + 未引号键混用
+        let mixed = quotedKeys.replacingOccurrences(of: "'", with: "\"")
+        return parse(mixed)
     }
 }
