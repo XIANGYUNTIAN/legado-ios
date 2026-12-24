@@ -338,7 +338,12 @@ final class ChapterLoader: @unchecked Sendable {
     // MARK: - 正文
 
     /// 抓取一章正文（同一地址的并发请求合并为一次）。永不抛错：失败以 `.failure` 返回。
-    func loadContent(title: String, url: String, altUrls: [String] = [], nextChapterUrl: String?) async -> ChapterContent {
+    ///
+    /// 章节磁盘缓存（审计 #26）：传入 `index` 时先查 `ChapterCache`（命中则不联网），
+    /// 联网成功且非空的**原文**（替换规则之前）写回缓存；失败 / 漫画 / 视频一律不缓存。
+    /// 返回的 `.text` 已应用当前替换规则（在后台执行，不占主线程）。
+    func loadContent(index: Int? = nil, title: String, url: String, altUrls: [String] = [],
+                     nextChapterUrl: String?) async -> ChapterContent {
         let task: Task<ChapterContent, Never>
         lock.lock()
         if let existing = inflight[url] {
@@ -346,8 +351,18 @@ final class ChapterLoader: @unchecked Sendable {
         } else {
             task = Task.detached { [weak self] in
                 guard let self else { return .failure("阅读器已关闭") }
-                return await self.performContent(title: title, url: url, altUrls: altUrls,
-                                                 nextChapterUrl: nextChapterUrl)
+                if let index, let cached = ChapterCache.shared.read(book: self.book, index: index, url: url) {
+                    return .text(self.displayText(fromRaw: cached))
+                }
+                let result = await self.performContent(title: title, url: url, altUrls: altUrls,
+                                                       nextChapterUrl: nextChapterUrl)
+                if case .text(let raw) = result {
+                    if let index, !raw.isEmpty {
+                        ChapterCache.shared.write(book: self.book, index: index, url: url, text: raw)
+                    }
+                    return .text(self.displayText(fromRaw: raw))
+                }
+                return result
             }
             inflight[url] = task
         }
@@ -474,12 +489,36 @@ final class ChapterLoader: @unchecked Sendable {
             }) ?? normalized
         }
 
-        // 替换净化（对齐 legado ReplaceRule）：清洗后再按规则去广告 / 修正文
+        // 返回**原文**（替换规则之前）：由 loadContent 写磁盘缓存，再按当前替换规则生成显示文本（审计 #26）
+        return .text(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    // MARK: - 替换规则（显示时应用）
+
+    /// 原文 → 显示文本：按当前替换规则净化（对齐 legado ReplaceRule）。任意线程可调用。
+    func displayText(fromRaw raw: String) -> String {
         let replaced = ReplaceRuleStore.shared.applyContent(
-            text, bookName: book.title,
+            raw, bookName: book.title,
             sourceName: source.bookSourceName, sourceUrl: source.bookSourceUrl
         ).trimmingCharacters(in: .whitespacesAndNewlines)
-        return .text(replaced.isEmpty ? "（本章无内容）" : replaced)
+        return replaced.isEmpty ? "（本章无内容）" : replaced
+    }
+
+    /// 替换规则变化后，用磁盘缓存的原文重新生成显示文本（后台执行）。
+    /// 返回 nil 表示该章没有缓存（调用方需要重新抓取）。
+    func redisplay(index: Int, url: String) async -> String? {
+        await Task.detached(priority: .userInitiated) { [weak self] () -> String? in
+            guard let self,
+                  let raw = ChapterCache.shared.read(book: self.book, index: index, url: url) else { return nil }
+            return self.displayText(fromRaw: raw)
+        }.value
+    }
+
+    /// 章节标题按当前替换规则（勾选「作用于标题」）净化。任意线程可调用。
+    func displayTitle(fromRaw raw: String) -> String {
+        ReplaceRuleStore.shared.applyTitle(raw, bookName: book.title,
+                                           sourceName: source.bookSourceName,
+                                           sourceUrl: source.bookSourceUrl)
     }
 
     /// 单页正文求值（仅 engineQueue 上调用）

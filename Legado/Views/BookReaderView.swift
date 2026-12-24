@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 #if canImport(PDFKit)
 import PDFKit
 #endif
@@ -64,6 +65,29 @@ private struct ScrollGeometryTriggerModifier: ViewModifier {
     }
 }
 
+/// 滚动模式各章节段在内容坐标系（readerContent）中的矩形：chapterIndex → frame。
+/// 坐标系挂在内容 VStack 上，与滚动偏移无关，只在布局变化时更新（不会每帧触发）。
+struct SegmentFramesKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// 滚动模式阅读进度跟踪（审计 #9）。
+///
+/// 引用类型、非 ObservableObject：滚动中频繁写入不会触发阅读页 body 重算。
+final class ScrollProgressTracker {
+    /// 各章节段的 frame（内容坐标系）
+    var segmentFrames: [Int: CGRect] = [:]
+    /// 切章 / 前插章节后的过渡期内不判定（视口跳动的中间帧会误判为上一章）
+    var suppressUntil = Date.distantPast
+    /// 用户是否真正滚动过（首屏不覆盖已保存的页偏移）
+    var hasScrolled = false
+    /// 最近一次写入 PagePositionStore 的偏移（节流用）
+    var lastSavedOffset = -1
+}
+
 struct ReaderChapter: Identifiable {
     var id = UUID()
     let title: String
@@ -76,6 +100,15 @@ struct ReaderChapter: Identifiable {
     var altUrls: [String] = []
     /// 滚动模式段：加载失败原因（非 nil 时显示错误与「重试」，不当正文）
     var loadError: String? = nil
+    /// 替换规则之前的章节名（网络书；替换规则变化后据此重新生成 title）
+    var rawTitle: String? = nil
+
+    /// 换标题（保留 id，避免列表 / 段整体重建）
+    func retitled(_ newTitle: String) -> ReaderChapter {
+        ReaderChapter(id: id, title: newTitle, text: text, url: url, isVolume: isVolume,
+                      image: image, isImagePage: isImagePage, altUrls: altUrls,
+                      loadError: loadError, rawTitle: rawTitle)
+    }
 }
 
 /// 数组安全下标：切章 / 异步回调里索引可能越界，避免崩溃
@@ -167,8 +200,13 @@ struct BookReaderView: View {
     @State private var reflowToken = 0
     /// 首次进入分页模式时的章内字符偏移（恢复退出前页面；nil → 章首页）
     @State private var restorePageOffset: Int? = nil
-    /// 最近一次翻页完成时的章内页偏移，用于退出时保存页位置
+    /// 最近一次翻页完成时的章内页偏移，用于退出时保存页位置。
+    /// 滚动模式下由 updateScrollProgress 按「顶部可见章节 + 章内大致字符偏移」更新（审计 #9）。
     @State private var lastPageOffset: Int = 0
+    /// 滚动模式进度跟踪（可见章节段 frame 等；引用类型，写入不触发重绘）
+    @State private var scrollTracker = ScrollProgressTracker()
+    /// 替换规则变化后重新应用的代号（新一轮开始时丢弃旧一轮的结果）
+    @State private var replaceGeneration = 0
 
     // MARK: - 下载（在线 TXT 导出）
 
@@ -181,6 +219,12 @@ struct BookReaderView: View {
     @State private var dlStart: Int = 0
     @State private var dlEnd: Int = 0
     @State private var dlAll: Bool = true
+    /// 下载任务句柄：关闭下载面板 / 退出阅读器时取消（审计 #22）
+    @State private var downloadTask: Task<Void, Never>? = nil
+    /// 下载轮次：取消后旧任务的收尾结果不覆盖新一轮的状态
+    @State private var downloadRunID = 0
+    /// 本书章节缓存占用（下载面板展示）
+    @State private var cacheUsageText: String? = nil
 
     /// 扫描版 PDF：整本文档句柄（仅 PDF 书籍在加载时打开一次），用于惰性渲染扫描页为图片。
     #if canImport(PDFKit)
@@ -195,6 +239,15 @@ struct BookReaderView: View {
 
     /// 连续加载的章节段上限，防止超长阅读会话内存无限增长
     private let maxSegments = 25
+
+    /// 替换规则（增删改 / 启停 / 总开关）变化通知，防抖 400ms。
+    /// 防抖同时保证 ReplaceRuleStore 的执行快照已在 persist() 里更新完（@Published 在 willSet 发出）。
+    private static let replaceRulesChanged: AnyPublisher<Void, Never> = Publishers.Merge(
+        ReplaceRuleStore.shared.$rules.dropFirst().map { _ in () },
+        ReplaceRuleStore.shared.$isGloballyEnabled.dropFirst().map { _ in () }
+    )
+    .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
+    .eraseToAnyPublisher()
 
     /// 排版相关设置指纹：任一排版/背景设置变化 → 指纹变化 → 触发 PagedReaderView 重建（实时联动）。
     /// 仅纳入影响版面布局的设置，排除翻页模式/动画/沉浸（不重排，避免无谓重建）。
@@ -285,7 +338,8 @@ struct BookReaderView: View {
                 }
             }
             .sheet(isPresented: $showChapterList) { chapterListSheet }
-            .sheet(isPresented: $showDownload) { downloadSheet }
+            // 关闭下载面板（取消 / 下滑）即取消在跑的下载（审计 #22）
+            .sheet(isPresented: $showDownload, onDismiss: { cancelDownload() }) { downloadSheet }
             .sheet(isPresented: $showDownloadShare) {
                 if let url = downloadURL {
                     ShareSheet(items: [url])
@@ -336,6 +390,10 @@ struct BookReaderView: View {
                 }
                 reflowToken += 1
             }
+            // 替换规则变化：已加载章节按新规则重新生成显示文本（审计 #26）
+            .onReceive(Self.replaceRulesChanged) { _ in reapplyReplaceRules() }
+            // 退出阅读器：取消在跑的下载（审计 #22）
+            .onDisappear { downloadTask?.cancel() }
             .onAppear {
                 // 避免 sheet dismiss 等原因导致重复加载、进度被重置
                 if !didLoad {
@@ -351,6 +409,10 @@ struct BookReaderView: View {
             .onChange(of: tts.paragraphs.count) { _, _ in followSpeechInPagedMode() }
             .onChange(of: settings.pageMode) { _, mode in
                 if mode == .page {
+                    // 滚动模式下跟踪到的位置先落盘（审计 #9），保证分页模式定位到同一章同一处
+                    if scrollTracker.hasScrolled {
+                        PagePositionStore.shared.save(bookId: book.id, chapter: currentIndex, offset: lastPageOffset)
+                    }
                     // 进入分页模式：恢复退出前页位置（章内字符偏移），并预取当前章正文避免空白。
                     restorePageOffset = PagePositionStore.shared.offset(bookId: book.id, chapter: currentIndex)
                     // 同步 lastPageOffset：PagedReaderView 重建（排版设置变化）时以此定位当前页
@@ -482,6 +544,15 @@ struct BookReaderView: View {
                                 .frame(height: 1)
                                 .id("segEnd-\(chapterIndex)")
                         }
+                        // 段在内容坐标系中的位置：用于判定顶部可见章节与章内偏移（审计 #9）
+                        .background(
+                            GeometryReader { segGeo in
+                                Color.clear.preference(
+                                    key: SegmentFramesKey.self,
+                                    value: [chapterIndex: segGeo.frame(in: .named("readerContent"))]
+                                )
+                            }
+                        )
                         .id("segTop-\(chapterIndex)")
                     }
 
@@ -497,6 +568,11 @@ struct BookReaderView: View {
                             .frame(maxWidth: .infinity)
                             .padding()
                     }
+                }
+                .coordinateSpace(name: "readerContent")
+                .onPreferenceChange(SegmentFramesKey.self) { frames in
+                    scrollTracker.segmentFrames = frames
+                    updateScrollProgress()
                 }
                 .padding(.horizontal, 20)
                 // 测量内容整体在滚动坐标系中的矩形：minY 反映滚动偏移、height 即内容高。
@@ -528,6 +604,7 @@ struct BookReaderView: View {
             .onPreferenceChange(ScrollContentKey.self) { rect in
                 guard rect.height > 0 else { return }
                 contentRect = rect
+                if lastScrollGeo == .zero { updateScrollProgress() }
                 // furthestTopOffset / suppressTopSentinel 的维护统一在 evaluatePreload
                 // 内完成（同时覆盖 iOS 18 onScrollGeometryChange 与 iOS 17 PreferenceKey），
                 // 此处仅传递几何数据。
@@ -553,7 +630,10 @@ struct BookReaderView: View {
             .modifier(ScrollGeometryTriggerModifier(
                 proxy: proxy,
                 lastScrollGeo: $lastScrollGeo,
-                evaluate: { [self] proxy in self.evaluatePreload(proxy: proxy) }
+                evaluate: { [self] proxy in
+                    self.updateScrollProgress()
+                    self.evaluatePreload(proxy: proxy)
+                }
             ))
         }
     }
@@ -610,8 +690,13 @@ struct BookReaderView: View {
     }
 
     /// 退出阅读时保存页位置（章 + 当前页字符偏移），下次进入恢复到退出前页面
+    /// 滚动模式：lastPageOffset 由 updateScrollProgress 随顶部可见章节一起更新，章与偏移始终配对，
+    /// 不会把旧章的偏移存到新章上（审计 #9）。
     @MainActor
     private func saveCurrentPagePosition() {
+        if settings.pageMode == .scroll {
+            updateScrollProgress()
+        }
         PagePositionStore.shared.save(bookId: book.id, chapter: currentIndex, offset: lastPageOffset)
     }
 
@@ -816,9 +901,19 @@ struct BookReaderView: View {
                 }
 
                 Section("说明") {
-                    Text("共 \(chapters.count) 章。本地书籍直接合并缓存文本；在线书籍将逐章抓取正文后合并为 TXT。")
+                    Text("共 \(chapters.count) 章。本地书籍直接合并文本；在线书籍优先读取章节缓存，未缓存的逐章抓取，边下边写入 TXT。加载失败的章节会跳过并列出。关闭本面板即取消下载。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                if book.supportsRuleReading {
+                    Section("章节缓存") {
+                        Text(cacheUsageText ?? "正在统计…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("清除本书章节缓存", role: .destructive) { clearBookCache() }
+                            .disabled(isDownloading)
+                    }
                 }
 
                 if let downloadMessage {
@@ -865,6 +960,7 @@ struct BookReaderView: View {
             }
             .onAppear {
                 if !isDownloading { downloadMessage = nil }
+                refreshCacheUsage()
                 dlStart = 0
                 dlEnd = max(chapters.count - 1, 0)
                 dlAll = true
@@ -872,38 +968,104 @@ struct BookReaderView: View {
         }
     }
 
-    /// 按章节范围合并导出 TXT（本地书走缓存文本、在线书逐章抓取），完成后调起分享面板
+    /// 按章节范围导出 TXT（审计 #22）：后台逐章取正文（本地书用内存文本、在线书优先磁盘缓存），
+    /// 边取边写临时文件，不写进视图 @State；关闭面板即取消；进度节流；失败章节跳过并汇总。
+    @MainActor
     private func startDownload(start: Int, end: Int) {
-        guard chapters.indices.contains(start), chapters.indices.contains(end), start <= end else { return }
-        isDownloading = true
-        downloadProgress = (0, end - start + 1)
-        downloadMessage = nil
-        Task { @MainActor in
-            var collected: [ReaderChapter] = []
-            var failed: [String] = []
-            for i in start...end {
-                guard chapters.indices.contains(i) else { break }
-                let ch = chapters[i]
-                let text = await ensureChapterText(i)
-                // 加载失败的章节不把错误写进 TXT（审计 #8），只记下章名
-                if chapterErrors[i] != nil && text.isEmpty {
-                    failed.append(ch.title)
-                } else {
-                    collected.append(ReaderChapter(title: ch.title, text: text, url: ch.url, isImagePage: ch.isImagePage))
-                }
-                downloadProgress.done += 1
-            }
-            let text = BookExporter.compose(title: book.displayTitle, author: book.author, chapters: collected)
-            let tmp = BookExporter.writeTxtFile(named: book.title, text: text)
-            downloadURL = tmp
-            isDownloading = false
-            if failed.isEmpty {
-                showDownload = false
-                showDownloadShare = true
+        guard !isDownloading, chapters.indices.contains(start), chapters.indices.contains(end), start <= end else { return }
+        let isNetwork = book.supportsRuleReading
+        let items: [BookDownloader.Item] = (start...end).map { i in
+            let ch = chapters[i]
+            let text: String?
+            if isNetwork {
+                if let t = ch.text, !t.isEmpty { text = t }
+                else if let t = chapterTexts[i], !t.isEmpty { text = t }
+                else { text = nil }
             } else {
-                let sample = failed.prefix(5).joined(separator: "、")
-                downloadMessage = "\(failed.count) 章加载失败、未写入 TXT：\(sample)\(failed.count > 5 ? " 等" : "")。可稍后重新下载。"
+                text = ch.isImagePage ? nil : (ch.text ?? "")
             }
+            return BookDownloader.Item(index: i, title: ch.title, text: text, url: ch.url,
+                                       altUrls: ch.altUrls, nextUrl: chapters[safe: i + 1]?.url,
+                                       isImagePage: ch.isImagePage)
+        }
+        let loader = isNetwork ? readerLoader() : nil
+        downloadTask?.cancel()
+        downloadRunID += 1
+        let runID = downloadRunID
+        isDownloading = true
+        downloadProgress = (0, items.count)
+        downloadMessage = nil
+        downloadURL = nil
+        let bookTitle = book.displayTitle
+        let author = book.author
+        let fileName = book.title
+        downloadTask = Task { @MainActor in
+            let outcome = await BookDownloader.run(
+                bookTitle: bookTitle, author: author, fileName: fileName,
+                items: items, loader: loader,
+                progress: { done, total in
+                    Task { @MainActor in
+                        if runID == downloadRunID, isDownloading { downloadProgress = (done, total) }
+                    }
+                }
+            )
+            finishDownload(outcome, runID: runID)
+        }
+    }
+
+    @MainActor
+    private func finishDownload(_ outcome: BookDownloader.Outcome, runID: Int) {
+        guard runID == downloadRunID else { return }   // 已被取消 / 新一轮覆盖
+        isDownloading = false
+        downloadTask = nil
+        refreshCacheUsage()
+        if outcome.cancelled { return }
+        downloadURL = outcome.fileURL
+        guard outcome.fileURL != nil else {
+            downloadMessage = "下载失败：所选 \(outcome.failed.count) 章都没有取到正文，请检查网络或书源后重试。"
+            return
+        }
+        if outcome.failed.isEmpty {
+            showDownload = false
+            showDownloadShare = true
+        } else {
+            let failed = outcome.failed
+            let sample = failed.prefix(5).joined(separator: "、")
+            downloadMessage = "已写入 \(outcome.written) 章；\(failed.count) 章加载失败、未写入 TXT：\(sample)\(failed.count > 5 ? " 等" : "")。可稍后重新下载（已成功的章节会走缓存）。"
+        }
+    }
+
+    /// 关闭下载面板 / 退出阅读器：取消在跑的下载（半成品文件由 BookDownloader 删除）
+    @MainActor
+    private func cancelDownload() {
+        guard let task = downloadTask else { return }
+        task.cancel()
+        downloadTask = nil
+        downloadRunID += 1
+        isDownloading = false
+        downloadProgress = (0, 0)
+    }
+
+    /// 统计本书章节缓存占用（后台）
+    @MainActor
+    private func refreshCacheUsage() {
+        guard book.supportsRuleReading else { return }
+        let target = book
+        Task { @MainActor in
+            let usage = await Task.detached(priority: .utility) { ChapterCache.shared.usage(book: target) }.value
+            let size = ByteCountFormatter.string(fromByteCount: usage.bytes, countStyle: .file)
+            cacheUsageText = usage.chapters == 0 ? "本书暂无章节缓存" : "已缓存 \(usage.chapters) 章，共 \(size)"
+        }
+    }
+
+    /// 清除本书章节磁盘缓存（已在内存中的章节不受影响，下次打开会重新联网抓取）
+    @MainActor
+    private func clearBookCache() {
+        let target = book
+        cacheUsageText = "正在清除…"
+        Task { @MainActor in
+            await Task.detached(priority: .utility) { ChapterCache.shared.clear(book: target) }.value
+            refreshCacheUsage()
         }
     }
 
@@ -914,6 +1076,11 @@ struct BookReaderView: View {
     private func goToChapter(_ index: Int) {
         guard chapters.indices.contains(index) else { return }
         if settings.pageMode == .page {
+            if index != currentIndex {
+                // 跳章后从新章首页开始：旧章的页偏移不能沿用到新章（审计 #9）
+                lastPageOffset = 0
+                restorePageOffset = nil
+            }
             currentIndex = index
             bookStore.updateProgress(bookID: book.id, chapterIndex: index)
             let ch = chapters[index]
@@ -932,6 +1099,13 @@ struct BookReaderView: View {
         currentIndex = index
         firstLoadedIndex = index
         lastLoadedIndex = index
+        // 显式切章回到章首：页偏移归零，不把旧章的偏移带到新章（审计 #9）
+        lastPageOffset = 0
+        restorePageOffset = nil
+        scrollTracker.segmentFrames = [:]
+        scrollTracker.suppressUntil = Date().addingTimeInterval(0.6)
+        scrollTracker.hasScrolled = false
+        scrollTracker.lastSavedOffset = -1
         if let text = chapter.text {
             segments = [ReaderChapter(title: chapter.title, text: text, url: chapter.url, isImagePage: chapter.isImagePage)]
             isLoadingMore = false
@@ -960,6 +1134,62 @@ struct BookReaderView: View {
         bookStore.updateProgress(bookID: book.id, chapterIndex: index)
     }
 
+    /// 滚动模式阅读进度（审计 #9）：以视口顶部下方一点为探测线，找到探测线所在的章节段，
+    /// 按其在段内的比例估算章内字符偏移（与分页模式 pageText 同一坐标：含「标题 + 两个换行」）。
+    /// - 顶部可见章节变化时才推进 currentIndex / 书签（预加载下一章不算读到）；
+    /// - lastPageOffset 与 currentIndex 同步更新，退出 / 切分页时存的是同一章的偏移；
+    /// - 节流写入 PagePositionStore（偏移变化 ≥ 120 字或换章时）。
+    @MainActor
+    private func updateScrollProgress() {
+        guard settings.pageMode == .scroll, !segments.isEmpty, !isLoading else { return }
+        let tracker = scrollTracker
+        guard Date() >= tracker.suppressUntil else { return }
+        let top: CGFloat
+        if lastScrollGeo != .zero {
+            top = CGFloat(lastScrollGeo.minY)
+        } else if contentRect.height > 0 {
+            top = -contentRect.minY
+        } else {
+            return
+        }
+        let probe = max(0, top) + 24
+        let loaded = tracker.segmentFrames.filter { $0.key >= firstLoadedIndex && $0.key <= lastLoadedIndex }
+        guard !loaded.isEmpty else { return }
+        // 起点在探测线之上的最后一段；都在下方（理论上不会）时取第一段
+        let above = loaded.filter { $0.value.minY <= probe }
+        let picked = above.max(by: { $0.value.minY < $1.value.minY })
+            ?? loaded.min(by: { $0.value.minY < $1.value.minY })
+        guard let picked, chapters.indices.contains(picked.key) else { return }
+        let chapterIdx = picked.key
+        let rect = picked.value
+        if top > 20 { tracker.hasScrolled = true }
+
+        var offset = 0
+        if rect.height > 1, let seg = segments[safe: chapterIdx - firstLoadedIndex],
+           !seg.isImagePage, seg.loadError == nil, let text = seg.text, !text.isEmpty {
+            var length = (text as NSString).length
+            if settings.showChapterHeader, !seg.title.isEmpty {
+                length += (seg.title as NSString).length + 2   // pageText = title + "\n\n" + body
+            }
+            let fraction = min(max(Double((probe - rect.minY) / rect.height), 0), 1)
+            offset = min(Int(fraction * Double(length)), max(length - 1, 0))
+        }
+
+        if chapterIdx != currentIndex {
+            currentIndex = chapterIdx
+            bookStore.updateProgress(bookID: book.id, chapterIndex: chapterIdx)
+            lastPageOffset = offset
+            restorePageOffset = offset
+            tracker.lastSavedOffset = offset
+            PagePositionStore.shared.save(bookId: book.id, chapter: chapterIdx, offset: offset)
+        } else if tracker.hasScrolled, abs(offset - tracker.lastSavedOffset) >= 120 || (offset == 0 && tracker.lastSavedOffset != 0) {
+            lastPageOffset = offset
+            restorePageOffset = offset
+            tracker.lastSavedOffset = offset
+            PagePositionStore.shared.save(bookId: book.id, chapter: chapterIdx, offset: offset)
+        }
+    }
+
     /// 统一的预加载判定（唯一触发入口）。
     /// - 底部：距内容末端 200pt 内即衔接下一章；内容不足一屏（短章）时同样成立，
     ///   因此连续几个短章会被依次追加直至填满视口（追加后内容变高→再次判定）。
@@ -979,7 +1209,9 @@ struct BookReaderView: View {
             guard lastScrollGeo.contentHeight > 0 else { return }
             // visibleRect 已含 safe area 内缩：maxY 即可视区域底边在内容坐标系中的位置，
             // minY 即顶边；scroll offset = -minY（minY 为负时表示已向下滚动）。
-            offset = max(0, -lastScrollGeo.minY)
+            // visibleRect 在内容坐标系中：向下滚动时 minY 为正（旧实现取负号，
+            // 导致 iOS 18 上 furthestTopOffset 恒为 0、回顶永远不衔接上一章）
+            offset = max(0, lastScrollGeo.minY)
             nearBottom = lastScrollGeo.maxY >= lastScrollGeo.contentHeight - 200
             nearTop = lastScrollGeo.minY <= 200
         } else {
@@ -993,9 +1225,8 @@ struct BookReaderView: View {
         furthestTopOffset = max(furthestTopOffset, offset)
         if offset > 200 { suppressTopSentinel = false }
         if nearBottom, lastLoadedIndex + 1 < chapters.count, segments.count < maxSegments {
-            // 首屏自动填充（用户尚未滚动过）只补正文、不推进书签，
-            // 否则刚打开一个短章就会把进度悄悄改到后面几章。
-            loadNextSegment(advanceProgress: furthestTopOffset > 1)
+            // 只预加载正文，不推进书签：进度由 updateScrollProgress 按「顶部可见章节」决定（审计 #9）
+            loadNextSegment()
             return
         }
         if nearTop, firstLoadedIndex > 0,
@@ -1005,9 +1236,8 @@ struct BookReaderView: View {
         }
     }
 
-    /// 滚动到底部：衔接下一章
-    /// - Parameter advanceProgress: 是否把阅读进度推进到新章节（首屏填充时为 false）
-    private func loadNextSegment(advanceProgress: Bool = true) {
+    /// 滚动到底部：衔接下一章（只追加正文段，不改变当前章 / 进度）
+    private func loadNextSegment() {
         guard sentinelsArmed, !isLoadingMore else { return }
         let next = lastLoadedIndex + 1
         guard chapters.indices.contains(next), segments.count < maxSegments else { return }
@@ -1015,19 +1245,19 @@ struct BookReaderView: View {
         let chapter = chapters[next]
         if chapter.isImagePage {
             // 扫描 / 矢量页：图片由正文区按需渲染，不抓取文本
-            appendSegment(chapter: chapter, text: nil, advanceProgress: advanceProgress)
+            appendSegment(chapter: chapter, text: nil)
             isLoadingMore = false
             return
         }
         if let text = chapter.text {
-            appendSegment(chapter: chapter, text: text, advanceProgress: advanceProgress)
+            appendSegment(chapter: chapter, text: text)
             isLoadingMore = false
         } else {
             Task { @MainActor in
                 let text = await fetchContentText(for: next)
                 // 期间用户可能已切章（segments 被重置），按首尾索引校验
                 if lastLoadedIndex == next - 1 {
-                    appendSegment(chapter: chapter, text: text, advanceProgress: advanceProgress,
+                    appendSegment(chapter: chapter, text: text,
                                   loadError: text == nil ? (chapterErrors[next] ?? "加载失败") : nil)
                 }
                 isLoadingMore = false
@@ -1063,15 +1293,13 @@ struct BookReaderView: View {
         }
     }
 
-    private func appendSegment(chapter: ReaderChapter, text: String?, advanceProgress: Bool = true,
-                               loadError: String? = nil) {
+    /// 追加下一章段。预加载不等于读到了：currentIndex / 进度只在它成为顶部可见章节时
+    /// 由 updateScrollProgress 推进（审计 #9）。
+    private func appendSegment(chapter: ReaderChapter, text: String?, loadError: String? = nil) {
         segments.append(ReaderChapter(title: chapter.title, text: text, url: chapter.url, image: nil,
                                       isImagePage: chapter.isImagePage, loadError: loadError))
         lastLoadedIndex += 1
         trimPageCache()
-        guard advanceProgress else { return }
-        currentIndex = lastLoadedIndex
-        bookStore.updateProgress(bookID: book.id, chapterIndex: lastLoadedIndex)
     }
 
     private func finishPrepend(chapter: ReaderChapter, text: String?, proxy: ScrollViewProxy,
@@ -1079,8 +1307,9 @@ struct BookReaderView: View {
         segments.insert(ReaderChapter(title: chapter.title, text: text, url: chapter.url, image: nil,
                                       isImagePage: chapter.isImagePage, loadError: loadError), at: 0)
         firstLoadedIndex -= 1
-        currentIndex = firstLoadedIndex
-        bookStore.updateProgress(bookID: book.id, chapterIndex: firstLoadedIndex)
+        // 前插的上一章在视口上方，视口仍停在原章：不改 currentIndex / 进度（审计 #9），
+        // 过渡帧（插入后、scrollTo 前）不做可见章节判定
+        scrollTracker.suppressUntil = Date().addingTimeInterval(0.5)
         trimPageCache()
         // 前插后内容顶端暂落在视口下方，抑制顶部预加载，直到用户再次向下
         // 滚动超过阈值后由 evaluatePreload 统一解除（覆盖 onScrollGeometryChange
@@ -1190,6 +1419,11 @@ struct BookReaderView: View {
                     currentIndex = savedIndex
                     firstLoadedIndex = savedIndex
                     lastLoadedIndex = savedIndex
+                    // 滚动进度跟踪重置：首屏不覆盖已保存的页偏移（用户真正滚动后才更新，审计 #9）
+                    scrollTracker.segmentFrames = [:]
+                    scrollTracker.hasScrolled = false
+                    scrollTracker.lastSavedOffset = -1
+                    scrollTracker.suppressUntil = Date().addingTimeInterval(0.6)
                     // 恢复退出前页位置（章内字符偏移）；无记录则从章首页开始
                     restorePageOffset = PagePositionStore.shared.offset(bookId: book.id, chapter: savedIndex)
                     // 同步 lastPageOffset：PagedReaderView 重建（排版设置变化）时以此定位当前页
@@ -1242,20 +1476,22 @@ struct BookReaderView: View {
     /// 本地书籍章节提取：按格式分发给 LocalBookReader（txt / epub / pdf / docx / mobi / azw3）。
     private func fetchLocalChapters(at url: URL) async throws -> [ReaderChapter] {
         let raw = try await LocalBookReader.chapters(format: book.format, title: book.displayTitle, at: url)
-        // 本地书同样走替换净化（正文 + 勾选「标题」的规则作用于章节名）
-        let store = ReplaceRuleStore.shared
+        // 本地书同样走替换净化（正文 + 勾选「标题」的规则作用于章节名）；整本替换放后台执行
         let bookName = book.title
-        return raw.map { chapter in
-            var copy = ReaderChapter(
-                title: store.applyTitle(chapter.title, bookName: bookName),
-                text: chapter.text, url: chapter.url, isVolume: chapter.isVolume,
-                image: chapter.image, isImagePage: chapter.isImagePage
-            )
-            if let text = chapter.text, !text.isEmpty {
-                copy.text = store.applyContent(text, bookName: bookName)
+        return await Task.detached(priority: .userInitiated) { () -> [ReaderChapter] in
+            let store = ReplaceRuleStore.shared
+            return raw.map { chapter in
+                var copy = ReaderChapter(
+                    title: store.applyTitle(chapter.title, bookName: bookName),
+                    text: chapter.text, url: chapter.url, isVolume: chapter.isVolume,
+                    image: chapter.image, isImagePage: chapter.isImagePage
+                )
+                if let text = chapter.text, !text.isEmpty {
+                    copy.text = store.applyContent(text, bookName: bookName)
+                }
+                return copy
             }
-            return copy
-        }
+        }.value
     }
 
     // MARK: - 规则阅读器
@@ -1306,7 +1542,8 @@ struct BookReaderView: View {
                 ReaderChapter(
                     title: store.applyTitle(entry.title, bookName: bookName,
                                             sourceName: sourceName, sourceUrl: sourceUrl),
-                    text: nil, url: entry.url, isVolume: entry.isVolume, altUrls: entry.altUrls
+                    text: nil, url: entry.url, isVolume: entry.isVolume, altUrls: entry.altUrls,
+                    rawTitle: entry.title
                 )
             }
         }.value
@@ -1327,8 +1564,9 @@ struct BookReaderView: View {
             return nil
         }
         chapterErrors[index] = nil
+        // 带上章节下标：ChapterLoader 先查磁盘缓存，联网成功后写缓存（审计 #26）
         let result = await loader.loadContent(
-            title: chapter.title, url: url, altUrls: chapter.altUrls,
+            index: index, title: chapter.title, url: url, altUrls: chapter.altUrls,
             nextChapterUrl: chapters[safe: index + 1]?.url
         )
         // 期间目录可能已重新加载：章节地址变了就丢弃结果
@@ -1382,6 +1620,125 @@ struct BookReaderView: View {
             // 保留原段 id，避免 ForEach 整段重建打断滚动
             updated.id = old.id
             segments[offset] = updated
+        }
+    }
+
+    // MARK: - 替换规则变化（审计 #26）
+
+    /// 替换规则变化后，已加载章节立即按新规则重新生成显示文本：
+    /// - 网络书：用磁盘缓存的原文重新应用规则（没有缓存的章重新抓取），标题按 rawTitle 重算；
+    /// - 本地书：重新解析本地文件并应用规则（本地文件就是原文）。
+    /// 分页模式清空分页缓存并整体重排，停在当前章的同一偏移附近。
+    @MainActor
+    private func reapplyReplaceRules() {
+        guard !chapters.isEmpty, !isLoading, errorMessage == nil else { return }
+        replaceGeneration += 1
+        let generation = replaceGeneration
+        if book.supportsRuleReading {
+            reapplyNetworkRules(generation)
+        } else if let url = bookStore.fileURL(for: book) {
+            reapplyLocalRules(at: url, generation)
+        }
+    }
+
+    @MainActor
+    private func reapplyNetworkRules(_ generation: Int) {
+        guard let loader = readerLoader() else { return }
+        let snapshot = chapters
+        Task { @MainActor in
+            // ① 章节名
+            let rawTitles = snapshot.map { $0.rawTitle }
+            let newTitles = await Task.detached(priority: .userInitiated) { () -> [String?] in
+                rawTitles.map { raw in raw.map { loader.displayTitle(fromRaw: $0) } }
+            }.value
+            guard generation == replaceGeneration, chapters.count == snapshot.count else { return }
+            for i in chapters.indices {
+                if let title = newTitles[i], title != chapters[i].title, chapters[i].url == snapshot[i].url {
+                    chapters[i] = chapters[i].retitled(title)
+                }
+            }
+            for k in segments.indices {
+                if let ch = chapters[safe: firstLoadedIndex + k], segments[k].title != ch.title {
+                    segments[k] = segments[k].retitled(ch.title)
+                }
+            }
+
+            // ② 正文：当前章优先，其余已加载章依次处理
+            var targets = Set(chapterTexts.keys)
+            for i in chapters.indices where chapters[i].text != nil { targets.insert(i) }
+            if !segments.isEmpty {
+                for i in firstLoadedIndex...(firstLoadedIndex + segments.count - 1) { targets.insert(i) }
+            }
+            let ordered = targets.filter { chapters.indices.contains($0) }
+                .sorted { abs($0 - currentIndex) < abs($1 - currentIndex) }
+            for idx in ordered {
+                guard generation == replaceGeneration, chapters.indices.contains(idx) else { return }
+                let ch = chapters[idx]
+                guard !ch.isImagePage, let url = ch.url, !url.isEmpty else { continue }
+                let display = await loader.redisplay(index: idx, url: url)
+                guard generation == replaceGeneration, chapters.indices.contains(idx),
+                      chapters[idx].url == url else { return }
+                let segOffset = idx - firstLoadedIndex
+                let inSegments = segments.indices.contains(segOffset)
+                if let display {
+                    chapters[idx].text = display
+                    chapterTexts[idx] = display
+                    if inSegments, segments[segOffset].loadError == nil {
+                        segments[segOffset] = ReaderChapter(id: segments[segOffset].id, title: chapters[idx].title,
+                                                            text: display, url: url)
+                    }
+                } else {
+                    // 没有原文缓存（例如缓存被清除）：丢掉旧显示文本，需要时重新抓取
+                    chapters[idx].text = nil
+                    chapterTexts[idx] = nil
+                    if inSegments, segments[segOffset].loadError == nil {
+                        let text = await fetchContentText(for: idx)
+                        guard generation == replaceGeneration else { return }
+                        let offset = idx - firstLoadedIndex
+                        if segments.indices.contains(offset), let chapter = chapters[safe: idx] {
+                            var updated = segment(for: chapter, index: idx, text: text)
+                            updated.id = segments[offset].id
+                            segments[offset] = updated
+                        }
+                    } else if idx == currentIndex {
+                        _ = await ensureChapterText(idx)
+                    }
+                }
+            }
+            guard generation == replaceGeneration else { return }
+            reflowAfterTextChange()
+        }
+    }
+
+    @MainActor
+    private func reapplyLocalRules(at url: URL, _ generation: Int) {
+        Task { @MainActor in
+            guard let result = try? await fetchLocalChapters(at: url) else { return }
+            guard generation == replaceGeneration, result.count == chapters.count else { return }
+            var updated = result
+            for i in updated.indices { updated[i].id = chapters[i].id }
+            chapters = updated
+            for k in segments.indices {
+                guard let ch = chapters[safe: firstLoadedIndex + k] else { continue }
+                let old = segments[k]
+                segments[k] = ReaderChapter(id: old.id, title: ch.title, text: ch.isImagePage ? nil : ch.text,
+                                            url: ch.url, isImagePage: ch.isImagePage, loadError: old.loadError)
+            }
+            for key in Array(chapterTexts.keys) {
+                if let text = chapters[safe: key]?.text, !text.isEmpty { chapterTexts[key] = text }
+            }
+            reflowAfterTextChange()
+        }
+    }
+
+    /// 正文变化后的重排：分页缓存按「章下标 + 文本长度」命中，替换后长度可能不变，必须清空；
+    /// 分页模式整体重建并停在当前偏移附近。
+    @MainActor
+    private func reflowAfterTextChange() {
+        paginator.invalidate()
+        if settings.pageMode == .page {
+            restorePageOffset = lastPageOffset
+            reflowToken += 1
         }
     }
 
