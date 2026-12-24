@@ -96,6 +96,8 @@ struct BookReaderView: View {
     @EnvironmentObject private var sourceStore: BookSourceStore
     @EnvironmentObject private var bookStore: BookStore
     @EnvironmentObject private var settings: ReaderSettings
+    /// 听书控制器（系统朗读，逐段读、自动连章）
+    @StateObject private var tts = SpeechController()
     /// 错误页必须能主动退出：沉浸模式会隐藏导航栏，仅靠系统返回按钮会「卡死」。
     @Environment(\.dismiss) private var dismiss
 
@@ -253,13 +255,19 @@ struct BookReaderView: View {
             .background(settings.effectiveBackground)
             .safeAreaInset(edge: .bottom) {
                 // 设置面板打开时以底部 inset 承载（正文自动上移，面板不遮挡正文 → live preview 可见）；
-                // 否则显示阅读工具栏（沉浸时按 chrome 显隐）。
-                if showSettings {
-                    ReaderSettingsPanel(settings: settings, onClose: { showSettings = false })
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
-                } else if chromeVisible {
-                    readerToolbar
+                // 否则显示阅读工具栏（沉浸时按 chrome 显隐）。听书时控制条常驻其上。
+                VStack(spacing: 8) {
+                    if tts.isActive {
+                        SpeechPlayerBar(tts: tts, foreground: settings.effectiveForeground)
+                            .padding(.horizontal, 12)
+                    }
+                    if showSettings {
+                        ReaderSettingsPanel(settings: settings, onClose: { showSettings = false })
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 8)
+                    } else if chromeVisible {
+                        readerToolbar
+                    }
                 }
             }
             .sheet(isPresented: $showChapterList) { chapterListSheet }
@@ -323,6 +331,7 @@ struct BookReaderView: View {
             }
             .onDisappear {
                 saveCurrentPagePosition()
+                tts.stop()
             }
             .onChange(of: settings.pageMode) { _, mode in
                 if mode == .page {
@@ -604,6 +613,15 @@ struct BookReaderView: View {
             .foregroundStyle(settings.effectiveForeground)
 
             Button {
+                startListening()
+            } label: {
+                Image(systemName: tts.isActive ? "headphones.circle.fill" : "headphones")
+                    .frame(width: 44, height: 44)
+            }
+            .disabled(chapters.isEmpty)
+            .foregroundStyle(settings.effectiveForeground)
+
+            Button {
                 showSettings = true
             } label: {
                 Image(systemName: "a.circle")
@@ -624,6 +642,25 @@ struct BookReaderView: View {
         .padding(.vertical, 6)
         .background(.ultraThinMaterial)
         .clipShape(Capsule())
+    }
+
+    // MARK: - 听书
+
+    /// 从当前章开始朗读；已在听书时再次点按即停止
+    @MainActor
+    private func startListening() {
+        if tts.isActive {
+            tts.stop()
+            return
+        }
+        tts.bookTitle = book.displayTitle
+        tts.chapterCount = chapters.count
+        tts.chapterTitle = { index in chapters[safe: index]?.title ?? "" }
+        tts.textProvider = { index in await ensureChapterText(index) }
+        tts.onChapterChange = { index in
+            if index != currentIndex { goToChapter(index) }
+        }
+        tts.start(chapter: currentIndex)
     }
 
     // MARK: - 章节目录
