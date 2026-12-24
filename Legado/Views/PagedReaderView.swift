@@ -23,6 +23,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
     var chapters: [ReaderChapter]
     /// 网络章正文缓存（chapterIndex → text）；本地章走 chapters[].text
     var texts: [Int: String]
+    /// 网络章加载失败原因（chapterIndex → 错误）：有值时显示「重试」占位页，不再自动抓取（审计 #8）
+    var failures: [Int: String] = [:]
     /// 当前全局章节下标（与 BookReaderView.currentIndex 双向绑定）
     @Binding var selection: Int
     /// 共享分页器（跨设置变化持久缓存与重排）
@@ -31,6 +33,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
     var initialPageOffset: Int?
     /// 按需抓取正文（对齐 ensureChapterText 语义：命中缓存直接返回，否则网络抓取）
     var onNeedsText: (Int) async -> String
+    /// 失败占位页的「重试」
+    var onRetry: (Int) -> Void = { _ in }
     /// 翻页完成回调：(chapterIndex, pageIndex, offset)。运行于主线程（UIKit delegate）。
     var onPageChange: @MainActor (Int, Int, Int) -> Void
     /// 扫描版 PDF 图片页渲染器（全局下标 → 图片视图）
@@ -166,6 +170,7 @@ struct PagedReaderView: UIViewControllerRepresentable {
             context.coordinator.currentPage = 0
             vc.setViewControllers([target], direction: dir,
                                   animated: settings.pageAnimation != .none)
+            context.coordinator.trimCacheAroundCurrent()
         }
 
         // 听书跟页：朗读段落所在页与当前页不同则翻过去（同章内）
@@ -185,7 +190,9 @@ struct PagedReaderView: UIViewControllerRepresentable {
         var parent: PagedReaderView
         var currentChapter: Int
         var currentPage: Int
-        private var vcCache: [String: UIViewController] = [:]
+        /// 页控制器缓存（key = "章:页"）。只保留当前章 ±1 章（审计 #4：旧实现只增不减，
+        /// 连续翻几十章会累积上千个整屏 CoreTextPageView）。
+        private var vcCache: [String: ReaderPageController] = [:]
         private var lastFingerprint = ""
         private weak var pvc: UIPageViewController?
         /// 排版重排令牌（与 parent.reflowToken 比对，变化即强制重排）。
@@ -294,24 +301,52 @@ struct PagedReaderView: UIViewControllerRepresentable {
                 )
                 let host = UIHostingController(rootView: img)
                 host.view.backgroundColor = bg
-                vcCache[key] = host
-                return host
+                let page = ReaderPageController(chapterIndex: chapterIndex, pageIndex: 0)
+                page.embed(host)
+                page.view.backgroundColor = bg
+                vcCache[key] = page
+                return page
             }
 
             // 文本页：按分页 range 取子串
             let ranges = parent.paginator.pages(chapterIndex: chapterIndex, text: parent.pageText(chapterIndex))
             if ranges.isEmpty {
-                // 正文未就绪：占位页（加载提示），并触发正文抓取。
-                // 不入 vcCache：文本就绪后 applyIfNeeded 非重排路径经 hasPageVC==false 重建为真实页，
-                // 否则占位页会永久卡在「正在加载正文…」。
-                Task { _ = await parent.onNeedsText(chapterIndex) }
-                let host = UIHostingController(
-                    rootView: Text("正在加载正文…")
-                        .font(.body)
-                        .foregroundStyle(Color.secondary)
-                )
-                host.view.backgroundColor = bg
-                return host
+                // 正文未就绪：占位页，不入 vcCache——文本就绪后 applyIfNeeded 非重排路径经
+                // hasPageVC==false 重建为真实页，否则占位页会永久卡住。
+                // 占位页同样带 (章, 页) 身份，可以从它继续翻到相邻章。
+                let page = ReaderPageController(chapterIndex: chapterIndex, pageIndex: 0)
+                page.view.backgroundColor = bg
+                if let failure = parent.failures[chapterIndex] {
+                    // 加载失败：显示原因与「重试」，不自动反复抓取
+                    page.placeholderFailed = true
+                    let retry = parent.onRetry
+                    let host = UIHostingController(rootView:
+                        VStack(spacing: 14) {
+                            Text("本章加载失败").font(.headline)
+                            Text(failure)
+                                .font(.footnote)
+                                .foregroundStyle(Color.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                            Button("重试") { retry(chapterIndex) }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    )
+                    host.view.backgroundColor = bg
+                    page.embed(host)
+                } else {
+                    page.placeholderFailed = false
+                    Task { _ = await parent.onNeedsText(chapterIndex) }
+                    let host = UIHostingController(
+                        rootView: Text("正在加载正文…")
+                            .font(.body)
+                            .foregroundStyle(Color.secondary)
+                    )
+                    host.view.backgroundColor = bg
+                    page.embed(host)
+                }
+                page.isPlaceholder = true
+                return page
             }
             guard ranges.indices.contains(pageIndex) else { return nil }
             let range = ranges[pageIndex]
@@ -328,11 +363,22 @@ struct PagedReaderView: UIViewControllerRepresentable {
             // 关键：bounds 变化时重绘而非缩放，否则面板出现/尺寸收缩时旧文本被拉伸「变形」
             pageView.contentMode = .redraw
 
-            let vc = UIViewController()
+            let vc = ReaderPageController(chapterIndex: chapterIndex, pageIndex: pageIndex)
             vc.view = pageView
             vcCache[key] = vc
             return vc
         }
+
+        /// 裁剪页控制器缓存：只保留 [center-1, center+1] 章的页（正在显示的页由
+        /// UIPageViewController 自己持有，移出缓存不影响显示）
+        private func trimCache(around center: Int) {
+            guard vcCache.count > 0 else { return }
+            for (key, vc) in vcCache where abs(vc.chapterIndex - center) > 1 {
+                vcCache.removeValue(forKey: key)
+            }
+        }
+
+        func trimCacheAroundCurrent() { trimCache(around: currentChapter) }
 
         private func hasPageVC(_ chapterIndex: Int, _ pageIndex: Int) -> Bool {
             vcCache["\(chapterIndex):\(pageIndex)"] != nil
@@ -370,7 +416,16 @@ struct PagedReaderView: UIViewControllerRepresentable {
             // 非重排：检查当前章文本是否刚就绪（占位 → 真实页）。
             // 占位页不入缓存，故文本就绪后 hasPageVC 为 false → 重建为真实页。
             let ranges = parent.paginator.pages(chapterIndex: currentChapter, text: parent.pageText(currentChapter))
-            if ranges.isEmpty { return }
+            if ranges.isEmpty {
+                // 占位页状态切换：加载中 ⇄ 失败（重试）时替换占位页
+                if let shown = pvc?.viewControllers?.first as? ReaderPageController, shown.isPlaceholder,
+                   shown.chapterIndex == currentChapter,
+                   shown.placeholderFailed != (parent.failures[currentChapter] != nil),
+                   let target = pageVC(chapterIndex: currentChapter, pageIndex: 0) {
+                    pvc?.setViewControllers([target], direction: .forward, animated: false)
+                }
+                return
+            }
             if currentPage >= ranges.count {
                 relayoutCurrentPage(to: currentOffset())
             } else if !hasPageVC(currentChapter, currentPage) {
@@ -442,6 +497,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
             if c > 0 {
                 let prevCount = pageCount(c - 1)
                 if prevCount > 0 { return pageVC(chapterIndex: c - 1, pageIndex: prevCount - 1) }
+                // 上一章加载失败：允许翻到失败占位页（可点「重试」），否则用户会卡在章首
+                if parent.failures[c - 1] != nil { return pageVC(chapterIndex: c - 1, pageIndex: 0) }
             }
             return nil
         }
@@ -454,6 +511,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
             // 章末页 → 下一章首页（需下一章已分页，否则返回 nil）
             if c + 1 < parent.chapters.count {
                 if pageCount(c + 1) > 0 { return pageVC(chapterIndex: c + 1, pageIndex: 0) }
+                // 下一章加载失败：翻到失败占位页（可点「重试」）
+                if parent.failures[c + 1] != nil { return pageVC(chapterIndex: c + 1, pageIndex: 0) }
             }
             return nil
         }
@@ -473,15 +532,42 @@ struct PagedReaderView: UIViewControllerRepresentable {
             let offset = ranges.indices.contains(p) ? ranges[p].location : 0
             parent.selection = c
             parent.onPageChange(c, p, offset)
+            trimCache(around: c)
         }
 
+        /// 页身份直接存在页控制器上（O(1)；旧实现线性反查整个缓存）
         private func identity(of vc: UIViewController) -> (Int, Int)? {
-            for (key, cached) in vcCache where cached === vc {
-                let parts = key.split(separator: ":").compactMap { Int($0) }
-                if parts.count == 2 { return (parts[0], parts[1]) }
-            }
-            return nil
+            guard let page = vc as? ReaderPageController else { return nil }
+            return (page.chapterIndex, page.pageIndex)
         }
+    }
+}
+
+/// 单页控制器：自带 (章, 页) 身份（审计 #4），占位页也有身份，可从占位页继续翻章。
+final class ReaderPageController: UIViewController {
+    let chapterIndex: Int
+    let pageIndex: Int
+    /// 正文未就绪的占位页（不入缓存）
+    var isPlaceholder = false
+    /// 占位页当前展示的是否为「加载失败」
+    var placeholderFailed = false
+
+    init(chapterIndex: Int, pageIndex: Int) {
+        self.chapterIndex = chapterIndex
+        self.pageIndex = pageIndex
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// 嵌入 SwiftUI 宿主（图片页 / 占位页）
+    func embed(_ child: UIViewController) {
+        addChild(child)
+        child.view.frame = view.bounds
+        child.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(child.view)
+        child.didMove(toParent: self)
     }
 }
 

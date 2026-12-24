@@ -254,8 +254,10 @@ enum JsBytes {
     /// JS 值 → 字节：字符串按 UTF-8；数组 / 类数组（含 Java 风格有符号字节）逐项取低 8 位
     static func from(_ value: JSValue?, charset: String? = nil) -> [UInt8]? {
         guard let value, !value.isUndefined, !value.isNull else { return nil }
-        if value.isString {
-            return LegadoCrypto.bytes(value.toString() ?? "", charset: charset)
+        // 原始字符串与 String 包装对象（`new java.lang.String(bytes)` 垫片返回的就是包装对象，
+        // isString 为 false）都按字符串取字节；旧实现把包装对象当类数组逐字符 toInt32 → 全 0（审计 #16）
+        if let text = primitiveString(value) {
+            return LegadoCrypto.bytes(text, charset: charset)
         }
         if value.isObject, let lengthValue = value.forProperty("length"), lengthValue.isNumber {
             let count = Int(lengthValue.toInt32())
@@ -274,6 +276,17 @@ enum JsBytes {
     /// 字节 → JS（Java byte[] 语义：有符号 -128…127）
     static func toJS(_ bytes: [UInt8]) -> [NSNumber] {
         bytes.map { NSNumber(value: Int8(bitPattern: $0)) }
+    }
+
+    /// 原始字符串或 String 包装对象 → Swift 字符串；其他类型返回 nil
+    static func primitiveString(_ value: JSValue) -> String? {
+        if value.isString { return value.toString() }
+        guard value.isObject, !value.isArray,
+              let className = value.context?.objectForKeyedSubscript("Object")?
+                .forProperty("prototype")?.forProperty("toString")?
+                .invokeMethod("call", withArguments: [value])?.toString(),
+              className == "[object String]" else { return nil }
+        return value.invokeMethod("valueOf", withArguments: [])?.toString() ?? value.toString()
     }
 
     static func optionalString(_ value: JSValue?) -> String? {
