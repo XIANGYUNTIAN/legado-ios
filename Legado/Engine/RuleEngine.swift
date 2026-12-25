@@ -395,6 +395,11 @@ final class RuleEngine {
         let replaceFirst = parts.count > 3
 
         if baseRule.isEmpty {
+            // 规则本身非空、只是模板回填为空（如 `@get:{name}` 变量未设置）：结果为空串。
+            // 旧实现同样落到下方「返回 input」，把整条 JSON 记录 / 整页 HTML 当字段值（作者栏显示一坨 JSON）
+            if !parts[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return ""
+            }
             // 纯替换规则（## 开头）：对 input / content 应用替换
             if let replaceRegex, !replaceRegex.isEmpty {
                 return try applyReplacement(

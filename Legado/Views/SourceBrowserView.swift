@@ -262,7 +262,7 @@ struct BrowserPlayerSheet: View {
                             Text("直链：" + media.url.absoluteString)
                                 .font(.caption2)
                                 .lineLimit(2)
-                            Text("路径：" + (proxyUsed ? "请求头代理" : "纯净直连")
+                            Text("路径：" + (proxyUsed ? "带请求头直连" : "纯净直连")
                                  + " · " + (retryNote.isEmpty ? "未重试" : retryNote))
                                 .font(.caption2)
                             HStack {
@@ -316,24 +316,15 @@ struct BrowserPlayerSheet: View {
     /// 覆盖代理改写 / 206 语义 / 起播超时误判；再失败才降级网页。
     private func start(clean: Bool) {
         guard !needsSoftDecoder else { return }
-        let isHLS = media.url.absoluteString.lowercased().contains("m3u8")
-        // 只对 HLS 套请求头代理：MP4 走代理要整段下载后再切片，大文件极慢。
-        let useProxy = !clean && isHLS && !media.headers.isEmpty
-        proxyUsed = useProxy
-        if useProxy {
-            let proxy = HeaderProxyLoader(headers: media.headers)
-            loader = proxy
-            if let proxied = proxy.proxiedURL(for: media.url) {
-                let asset = AVURLAsset(url: proxied)
-                asset.resourceLoader.setDelegate(proxy, queue: DispatchQueue(label: "legado.browser.resource"))
-                player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
-            } else {
-                loader = nil
-                proxyUsed = false
-                player.replaceCurrentItem(with: AVPlayerItem(url: media.url))
-            }
+        // 带头播放：书源 / 选集给的 Referer、UA 等经 AVURLAsset 原生选项注入（HLS 子请求同样生效），
+        // 不再套 HeaderProxyLoader 自定义 scheme——HLS 分片经 resourceLoader 回传数据必然失败，
+        // 旧实现首播 10s 必败再纯净重试，用户看到的就是「解析成功却播不了」。MP4 同样可安全带头。
+        let useHeaders = !clean && !media.headers.isEmpty
+        proxyUsed = useHeaders
+        loader = nil
+        if useHeaders {
+            player.replaceCurrentItem(with: MediaAssetFactory.playerItem(url: media.url, headers: media.headers))
         } else {
-            loader = nil
             player.replaceCurrentItem(with: AVPlayerItem(url: media.url))
         }
         player.play()
@@ -372,6 +363,7 @@ final class PlaybackMonitor: NSObject {
     private let player: AVPlayer
     private let onFail: () -> Void
     private var statusObs: NSKeyValueObservation?
+    private var itemObs: NSKeyValueObservation?
     private var timer: Timer?
     private var fired = false
     private var elapsed = 0
@@ -386,6 +378,14 @@ final class PlaybackMonitor: NSObject {
         statusObs = player.observe(\.status, options: [.initial, .new]) { [weak self] p, _ in
             if p.status == .failed { Task { @MainActor in self?.fire() } }
         }
+        // AVPlayer.status 不反映播放项错误（403 / 解码失败都只体现在 currentItem.status），
+        // 旧实现只能等满超时才判失败；这里直接监听当前播放项，失败立即进入下一步重试
+        itemObs = player.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            if item.status == .failed {
+                print("[video] 播放项失败：\(item.error?.localizedDescription ?? "")")
+                Task { @MainActor in self?.fire() }
+            }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
@@ -394,6 +394,7 @@ final class PlaybackMonitor: NSObject {
     deinit {
         timer?.invalidate()
         statusObs?.invalidate()
+        itemObs?.invalidate()
     }
 
     private func tick() {
@@ -415,6 +416,7 @@ final class PlaybackMonitor: NSObject {
         fired = true
         timer?.invalidate()
         statusObs?.invalidate()
+        itemObs?.invalidate()
         onFail()
     }
 }
