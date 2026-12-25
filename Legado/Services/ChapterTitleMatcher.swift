@@ -222,7 +222,8 @@ enum ChapterTitleMatcher {
         var section = 0    // 万以内已结算部分
         var number = 0     // 当前待乘单位的数字
         for ch in raw {
-            if let d = digits[ch] ?? ch.wholeNumberValue {
+            // 注意：Character.wholeNumberValue 对「十 / 百 / 万」也返回数值，只能用于 ASCII 数字
+            if let d = digits[ch] ?? (ch.isASCII ? ch.wholeNumberValue : nil) {
                 number = number * 10 + d
                 if number > 1_000_000 { return nil }
             } else if let u = units[ch] {
