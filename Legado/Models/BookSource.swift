@@ -9,6 +9,44 @@ enum BookSourceType: Int, Codable {
     case video = 4
 }
 
+/// 书源内容大类（发现页分类筛选等界面复用，见 `BookSource.contentCategory`）。
+/// 与 `BookSourceType` 不同：后者是书源 JSON 里的原始字段（大量书源缺失或填错），
+/// 这里综合类型字段、名称 / 分组 / 说明与规则特征推断用户眼中的「这是什么源」。
+enum BookSourceCategory: String, CaseIterable, Identifiable {
+    case novel
+    case comic
+    case audio
+    case video
+    case adult
+    case other
+
+    var id: String { rawValue }
+
+    /// 界面展示名
+    var title: String {
+        switch self {
+        case .novel: return "小说书源"
+        case .comic: return "漫画书源"
+        case .audio: return "有声书源"
+        case .video: return "影视书源"
+        case .adult: return "成人书源"
+        case .other: return "其他"
+        }
+    }
+
+    /// SF Symbol 图标名
+    var systemImage: String {
+        switch self {
+        case .novel: return "book"
+        case .comic: return "photo.on.rectangle"
+        case .audio: return "headphones"
+        case .video: return "play.rectangle"
+        case .adult: return "eye.slash"
+        case .other: return "doc"
+        }
+    }
+}
+
 /// 书源规则集：字段与 legado 书源 JSON 的 ruleSearch / ruleExplore /
 /// ruleBookInfo / ruleToc / ruleContent 完全对齐，未使用的字段留空。
 ///
@@ -270,6 +308,51 @@ struct BookSource: Codable, Identifiable, Equatable {
         let hints = ["漫画", "画集", "本子", "图片", "comic", "manga",
                      "manhua", "cartoon"]
         return hints.contains { text.contains($0) }
+    }
+
+    // MARK: - 内容大类
+
+    /// 名称 / 分组中出现即判为成人源的关键词（已统一小写）。
+    /// 刻意保守：单字「黄」会误伤「黄果剧场」「黄金屋」「炎黄」等正常站点，只收「黄漫 / 黄书」等复合词；
+    /// 「h」「av」「肉」之类过短的词同理不收。
+    /// 「本子」同时也是漫画关键词，这里成人判定优先于漫画。
+    static let adultNameHints: [String] = [
+        "🔞", "18+", "18禁", "r18", "r-18", "nsfw", "hentai",
+        "成人", "福利", "绅士", "本子", "里番",
+        "黄漫", "黄书", "黄文", "黄片", "黄网"
+    ]
+
+    /// 书源说明（bookSourceComment）里只认强信号：说明常是长段文字，
+    /// 可能出现「本源不含福利内容」「适合成人阅读习惯」之类表述，中文词误判风险高。
+    static let adultCommentHints: [String] = ["🔞", "18+", "18禁", "r18", "nsfw", "hentai"]
+
+    /// 名称 / 分组中出现即判为有声源的关键词（已统一小写）
+    static let audioNameHints: [String] = ["有声", "听书", "广播剧", "audio"]
+
+    /// 是否为成人内容书源（名称 / 分组 / 说明命中关键词）
+    var isAdultLike: Bool {
+        let nameText = "\(bookSourceName) \(bookSourceGroup ?? "")".lowercased()
+        if Self.adultNameHints.contains(where: { nameText.contains($0) }) { return true }
+        let comment = bookSourceComment.lowercased()
+        return Self.adultCommentHints.contains { comment.contains($0) }
+    }
+
+    /// 书源内容大类。判定顺序（先命中先返回）：
+    /// 1. 成人：`isAdultLike`（优先于其它所有类型，避免成人漫画 / 影视混入普通分类）；
+    /// 2. 影视：`isVideoLike`；
+    /// 3. 漫画：`isComicLike`；
+    /// 4. 有声：bookSourceType == .audio，或名称 / 分组含 有声 / 听书 / 广播剧 / audio；
+    /// 5. 小说：bookSourceType == .text（缺省值）；
+    /// 6. 其他：文件源等其余情况。
+    var contentCategory: BookSourceCategory {
+        if isAdultLike { return .adult }
+        if isVideoLike { return .video }
+        if isComicLike { return .comic }
+        if bookSourceType == .audio { return .audio }
+        let nameText = "\(bookSourceName) \(bookSourceGroup ?? "")".lowercased()
+        if Self.audioNameHints.contains(where: { nameText.contains($0) }) { return .audio }
+        if bookSourceType == .text { return .novel }
+        return .other
     }
 
     /// 书源地址规范化比较：导入时的首尾空白、末尾斜杠、大小写差异，
