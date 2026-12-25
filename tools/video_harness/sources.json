@@ -1,0 +1,17 @@
+[
+{"bookSourceName":"量子资源网","bookSourceType":0,"bookSourceUrl":"http://23.224.101.30/","enabled":true,"enabledCookieJar":true,
+ "ruleSearch":{"author":"$.vod_director","bookList":"$.list","bookUrl":"$.vod_id@js:result='/api.php/provide/vod/?ac=detail&ids='+String(result);","coverUrl":"$.vod_pic","intro":"$.vod_remarks","kind":"$.vod_class","name":"$.vod_name"},
+ "ruleToc":{"chapterList":"@js:\nvar data = JSON.parse(src);\nvar vod = data.list[0];\nvar playUrl = vod.vod_play_url || '';\nvar lines = playUrl.split('$$$');\nvar m3u8Line = lines.length > 1 ? lines[1] : lines[0];\nvar eps = m3u8Line.split('#');\nvar list = [];\nfor (var i = 0; i < eps.length; i++) {\n  var idx = eps[i].indexOf('$');\n  if (idx > 0) {\n    list.push({\n      text: eps[i].substring(0, idx),\n      href: eps[i].substring(idx + 1)\n    });\n  }\n}\nlist","chapterName":"text","chapterUrl":"href"},
+ "ruleContent":{"content":"@js:\njava.startBrowser(baseUrl, book.name + ' - ' + chapter.title);\njava.toast('正在加载: ' + chapter.title);\nresult = baseUrl;"},
+ "searchUrl":"/api.php/provide/vod/?ac=detail&wd={{key}}&pg={{page}}"},
+{"bookSourceName":"非凡资源网","bookSourceType":0,"bookSourceUrl":"http://23.225.142.42","enabled":true,"enabledCookieJar":true,
+ "ruleSearch":{"author":"$.vod_director","bookList":"$.list","bookUrl":"$.vod_id@js:result='/api.php/provide/vod/?ac=detail&ids='+String(result);","coverUrl":"$.vod_pic","intro":"$.vod_remarks","kind":"$.vod_class","name":"$.vod_name"},
+ "ruleToc":{"chapterList":"@js:\nvar data = JSON.parse(src);\nvar vod = data.list[0];\nvar playUrl = vod.vod_play_url || '';\nvar lines = playUrl.split('$$$');\nvar m3u8Line = lines.length > 1 ? lines[1] : lines[0];\nvar eps = m3u8Line.split('#');\nvar list = [];\nfor (var i = 0; i < eps.length; i++) {\n  var idx = eps[i].indexOf('$');\n  if (idx > 0) {\n    list.push({\n      text: eps[i].substring(0, idx),\n      href: eps[i].substring(idx + 1)\n    });\n  }\n}\nlist","chapterName":"text","chapterUrl":"href"},
+ "ruleContent":{"content":"@js:\njava.startBrowser(baseUrl, book.name + ' - ' + chapter.title);\nresult = baseUrl;"},
+ "searchUrl":"/api.php/provide/vod/?ac=detail&wd={{key}}&pg={{page}}"},
+{"bookSourceName":"📺 资源采集(toc-only)","bookSourceType":0,"bookSourceUrl":"http://23.224.101.30/","enabled":true,"enabledCookieJar":false,
+ "ruleSearch":{"author":"@get:{name}","bookList":"$.list","bookUrl":"/api.php/provide/vod/?ac=detail&ids={{$.vod_id}}","coverUrl":"$.vod_pic","intro":"{{$.vod_content}}@get:{p}","kind":"{{$.type_name&&$.vod_remarks&&$.vod_class##\\s##,}}\n{{$.vod_time##\\s.*}}","lastChapter":"$.vod_duration##\\[db\\:时长\\]","name":"$.vod_name","wordCount":"{{$.vod_score}}分##^分"},
+ "ruleToc":{"chapterList":"$..vod_play_url\n@js:\njson=[]\nres=String(result[0])\nlist=(list=res.split('$$$'))?(String(list[1]).match(/\\.(mp4|m3u8)/)?list[1]:list[0]).split('#'):res.split('#')\nif(list){for(i in list){\n\t\tlist1=list[i].split('$')\n\t\tjson.push(JSON.stringify({\n\t\t\t\tname:list1[0]?'《'+book.name+'》 '+list1[0]:'',\n\t\t\t\turl:list1[1]?list1[1]:(list1[0].match(/http/)?list1[0]:'')\n\t\t\t}))\n\t}}\nelse{\n\t\tlist1=res.split('$')\n\t\tjson.push(JSON.stringify({\n\t\t\t\tname:list1[0]?book.name+list1[0]:'',\n\t\t\t\turl:list1[1]?list1[1]:(list1[0].match(/http/)?list1[0]:'')\n\t\t\t}))\n\t}\njson","chapterName":"$.name","chapterUrl":"$.url"},
+ "ruleContent":{"content":"@js:\nif(true){java.startBrowser(baseUrl,title)}\n'<p>【刷新正文】播放</p>'"},
+ "searchUrl":"/api.php/provide/vod/?ac=detail&wd={{key}}&pg={{page}}"}
+]

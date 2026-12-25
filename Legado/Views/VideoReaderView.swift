@@ -7,7 +7,7 @@ import AVFoundation
 /// 与文本阅读器完全独立：书籍为视频源时由 BookReaderView 直接路由到本视图，
 /// 不触碰文本引擎。负责：抓取目录（复用规则引擎）→ 抓取并解析章节播放地址
 /// （纯 URL / JSON / 内联 m3u8）→ 用原生 AVPlayer 播放（HLS/MP4），并对需要
-/// 防盗链头的 HLS 通过 AVAssetResourceLoader 代理注入请求头。
+/// 防盗链头的 HLS 通过 AVURLAsset 原生请求头选项注入（MediaAssetFactory）。
 ///
 /// 已知限制（MVP，已在方案中与公子确认）：
 /// - 原生 AVPlayer 不支持 DASH(.mpd) / FLV(.flv)，遇此类型给出明确提示而非崩溃；
@@ -29,8 +29,8 @@ struct VideoReaderView: View {
     @State private var showChapterList = false
     @State private var selectedQuality: Int?
     @State private var player: AVPlayer?
-    /// 持有 resourceLoader 代理（delegate 为 weak，必须强引用，否则请求无人接管）
-    @State private var activeLoaders: [ObjectIdentifier: HeaderProxyLoader] = [:]
+    /// 监听当前播放项失败（带头播放失败 → 纯净直连重试一次）
+    @State private var failureWatch: MediaAssetFactory.FailureWatch?
     /// 视频嗅探器（sourceRegex / webJs 链路）
     @State private var sniffer = WebViewSniffer()
 
@@ -100,7 +100,8 @@ struct VideoReaderView: View {
                     VideoPlayer(player: player)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.black)
-                        .onAppear { buildAndPlay(asset) }
+                        // setAsset 已经起播；这里只兜底「尚未建立播放项」的情况，避免同一地址被加载两遍
+                        .onAppear { if player?.currentItem == nil { buildAndPlay(asset) } }
                         .onChange(of: selectedQuality) { _, _ in buildAndPlay(asset) }
                 }
             }
@@ -300,10 +301,10 @@ struct VideoReaderView: View {
         }
     }
 
-    /// HLS 播放注入书源防盗链头。只对 HLS 启用：HeaderProxyLoader 会把每个请求
-    /// 完整下载后再切片返回，MP4 大文件走代理会严重拖慢播放，故 MP4 保持直连。
+    /// 播放注入书源防盗链头（Referer / Origin / UA / Cookie / Authorization）。
+    /// 头经 AVURLAsset 原生选项注入、分片由系统直拉，MP4 不再有「代理整段下载」的问题，
+    /// 故 HLS 与 MP4 一视同仁（旧实现只给 HLS 带头，需要 Referer 的 MP4 直链一律 403）。
     private func applySourceHeaders(to a: VideoPlayAsset) -> VideoPlayAsset {
-        guard a.type == .hls || a.inlineM3U8?.isEmpty == false else { return a }
         let extra = sourceHeaders.filter { entry in
             let k = entry.key.lowercased()
             return k == "referer" || k == "origin" || k == "user-agent"
@@ -360,9 +361,11 @@ struct VideoReaderView: View {
             effectiveURL = a.activeURL
         }
         guard let url = effectiveURL else { return }
-        let item = makePlayerItem(url: url, headers: a.headers)
-        if player == nil { player = AVPlayer() }
-        player?.replaceCurrentItem(with: item)
+        // 先确保播放器存在：失败重试闭包需要捕获它
+        let target = player ?? AVPlayer()
+        if player == nil { player = target }
+        let item = makePlayerItem(url: url, headers: a.headers, player: target)
+        target.replaceCurrentItem(with: item)
         player?.play()
     }
 
@@ -414,18 +417,21 @@ struct VideoReaderView: View {
                        base: chapterURL)
     }
 
-    /// 构造 AVPlayerItem：无防盗链头直接用 URL；否则经 HeaderProxyLoader 代理注入头。
-    private func makePlayerItem(url: URL, headers: [String: String]) -> AVPlayerItem {
-        if headers.isEmpty {
-            return AVPlayerItem(url: url)
+    /// 构造 AVPlayerItem：书源防盗链头经 AVURLAsset 原生选项注入（HLS 的变体 / 分片 / 密钥请求同样生效），
+    /// 不再走 HeaderProxyLoader 自定义 scheme（HLS 分片无法经 resourceLoader 回传数据，见 MediaAssetFactory）。
+    /// 带头播放失败时自动用「不带头纯净直连」重试一次。
+    private func makePlayerItem(url: URL, headers: [String: String], player: AVPlayer) -> AVPlayerItem {
+        let item = MediaAssetFactory.playerItem(url: url, headers: headers)
+        guard !headers.isEmpty else {
+            failureWatch = MediaAssetFactory.FailureWatch(item: item, onFail: nil)
+            return item
         }
-        let loader = HeaderProxyLoader(headers: headers)
-        guard let proxied = loader.proxiedURL(for: url) else { return AVPlayerItem(url: url) }
-        let avAsset = AVURLAsset(url: proxied)
-        avAsset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "legado.video.loader"))
-        // 仅保留当前 loader，避免历史实例泄漏
-        activeLoaders = [ObjectIdentifier(avAsset): loader]
-        return AVPlayerItem(asset: avAsset)
+        failureWatch = MediaAssetFactory.FailureWatch(item: item) { [weak player] in
+            // 原生头注入仍被 CDN 拒（或头本身有问题）：退回不带任何附加头的纯净直连
+            player?.replaceCurrentItem(with: AVPlayerItem(url: url))
+            player?.play()
+        }
+        return item
     }
 
     private func previous() {
@@ -547,6 +553,63 @@ struct VideoReaderView: View {
         }
     }
 }
+
+/// 播放项构造（视频阅读器 / 浏览器播放器 / 选集面板共用）。
+///
+/// 根因说明（2026-12-25 影视全挂排查）：旧实现对「带防盗链头的 HLS」一律套 `HeaderProxyLoader`
+/// 自定义 scheme，把 m3u8 里的变体与 .ts 分片也改写成 `legadohdr://`，再由 resourceLoader 下载后回传数据。
+/// AVFoundation 的 HLS 栈不接受经 resourceLoader 回传的**媒体分片数据**（只允许 playlist / 密钥，
+/// 分片必须是真实 http(s) 地址或重定向），且 contentType 传的是 MIME 而非 UTI——结果是黑屏、
+/// 进度 --:--，直到 10s 超时。采集站 ▶ 路径总会带 Referer / UA，于是**每一次**首播都走这条必败路径。
+///
+/// 现在改为 AVURLAsset 原生选项：`AVURLAssetHTTPHeaderFieldsKey`（Referer / Cookie / Origin 等，
+/// 对 HLS 的 master / variant / 分片 / 密钥请求全部生效）+ `AVURLAssetHTTPUserAgentKey`（iOS 16+ 正式 API），
+/// 分片仍由系统 HLS 栈直接拉取。HeaderProxyLoader 保留类型以兼容旧代码，但不再用于播放。
+enum MediaAssetFactory {
+    /// 不应交给播放器的请求头（由系统按请求自行设置）
+    private static let skipped: Set<String> = ["range", "host", "content-length", "accept-encoding", "connection"]
+
+    static func asset(url: URL, headers: [String: String]) -> AVURLAsset {
+        var fields: [String: String] = [:]
+        var userAgent: String?
+        for (key, value) in headers {
+            let lower = key.lowercased()
+            if skipped.contains(lower) || value.isEmpty { continue }
+            if lower == "user-agent" { userAgent = value; continue }
+            fields[key] = value
+        }
+        var options: [String: Any] = [:]
+        if !fields.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = fields }
+        if let userAgent { options[AVURLAssetHTTPUserAgentKey] = userAgent }
+        return AVURLAsset(url: url, options: options.isEmpty ? nil : options)
+    }
+
+    static func playerItem(url: URL, headers: [String: String]) -> AVPlayerItem {
+        AVPlayerItem(asset: asset(url: url, headers: headers))
+    }
+
+    /// 播放项失败监听：item.status == .failed 时回调一次（AVPlayer.status 不反映播放项错误）
+    final class FailureWatch {
+        private var observation: NSKeyValueObservation?
+        private var fired = false
+
+        init(item: AVPlayerItem, onFail: (() -> Void)?) {
+            guard let onFail else { return }
+            observation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                guard item.status == .failed else { return }
+                DispatchQueue.main.async {
+                    guard let self, !self.fired else { return }
+                    self.fired = true
+                    print("[video] 带头播放失败，改纯净直连：\(item.error?.localizedDescription ?? "")")
+                    onFail()
+                }
+            }
+        }
+
+        deinit { observation?.invalidate() }
+    }
+}
+
 
 /// HLS / 普通媒体的请求头注入代理。
 ///

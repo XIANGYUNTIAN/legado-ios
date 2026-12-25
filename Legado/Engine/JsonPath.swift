@@ -43,8 +43,21 @@ enum JsonPath {
             return NSNumber(value: current.count)
         }
         if current.isEmpty { return nil }
-        if current.count == 1 { return current[0] }
+        // Jayway 语义：不定路径（`..` 递归 / `*` 通配 / 过滤器 / 切片 / 多键多索引）**恒返回列表**，
+        // 哪怕只命中一个值。影视采集源普遍写 `$..vod_play_url` + `@js: res=String(result[0])`：
+        // 旧实现命中一条时解包成字符串，`result[0]` 取到的是首字符（"第"），整张目录变成一集空地址。
+        if current.count == 1 && !tokens.contains(where: isIndefinite) { return current[0] }
         return current
+    }
+
+    /// 该 token 是否让路径成为 Jayway「不定路径」（结果恒为列表）
+    private static func isIndefinite(_ token: Token) -> Bool {
+        switch token {
+        case .descend, .wildcard, .filter, .slice: return true
+        case .keys(let names): return names.count > 1
+        case .indexes(let list): return list.count > 1
+        case .key: return false
+        }
     }
 
     // MARK: 词法
