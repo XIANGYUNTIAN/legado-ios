@@ -223,6 +223,19 @@ enum SearchCoordinator {
         var seen = Set<String>()
     }
 
+    /// 换源用：单个书源精确搜索（同步阻塞调用线程，**勿在主线程 / 协作线程池调用**，
+    /// 由 SourceSwitchService 放在全局并发队列上执行）。不绑定 currentWorker，
+    /// 因而与书架搜索互不干扰；停止搜索（stopCurrent）也不会误停换源。
+    static func searchSingleSourceBlocking(source: BookSource, keyword: String,
+                                           timeout: TimeInterval) throws -> [ExploredBook] {
+        try runSourceSync(source: source, keyword: keyword, mode: .precise, timeout: timeout).0
+    }
+
+    /// 精确书名判定（与精确搜索同一套：允许「全本 / 第一卷」等装饰，拒绝「诛仙诀」）
+    static func isSameBookName(_ name: String, _ keyword: String) -> Bool {
+        strictMatchName(name, keyword)
+    }
+
     /// async→sync 桥：把单源搜索放到独立 Task 执行，当前 Operation 线程阻塞等待结果。
     /// 阻塞发生在 OperationQueue 自备线程（plentiful），不占用协作线程池，避免饿死。
     private static func runSourceSync(source: BookSource,

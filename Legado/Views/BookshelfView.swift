@@ -31,6 +31,9 @@ struct BookshelfView: View {
     // 行内详情展开
     @State private var expandedIDs: Set<String> = []
 
+    // 换源（长按书籍）
+    @State private var switchingBook: Book? = nil
+
     var body: some View {
         Group {
             if shelfSettings.layout == .grid {
@@ -152,6 +155,12 @@ struct BookshelfView: View {
         .sheet(isPresented: $showSearch) {
             BookSearchView()
         }
+        .sheet(item: $switchingBook) { target in
+            SourceSwitchView(book: target) { prepared in
+                let applied = bookStore.applySourceSwitch(prepared)
+                showMessage("《\(applied.displayTitle)》已换源到「\(applied.originName ?? prepared.source.bookSourceName)」", false)
+            }
+        }
         .confirmationDialog("确认删除", isPresented: $showDeleteConfirm) {
             Button("删除 \(selection.count) 本书", role: .destructive) {
                 bookStore.delete(ids: Array(selection))
@@ -223,6 +232,7 @@ struct BookshelfView: View {
                     showReader = true
                 }
             }
+            .contextMenu { sourceSwitchMenu(book) }
             // 行内展开的详情（点击行右侧箭头展开/收起，避免进入二级详情页）
             if expandedIDs.contains(book.id) {
                 bookDetails(book)
@@ -317,6 +327,28 @@ struct BookshelfView: View {
             } else {
                 selectedBook = book
                 showReader = true
+            }
+        }
+        .contextMenu { sourceSwitchMenu(book) }
+    }
+
+    /// 长按菜单：换源 / 切回原书源（只对书源规则阅读的网络书显示）
+    @ViewBuilder
+    private func sourceSwitchMenu(_ book: Book) -> some View {
+        if !isSelecting, book.supportsRuleReading {
+            Button {
+                switchingBook = book
+            } label: {
+                Label("换源", systemImage: "arrow.triangle.2.circlepath")
+            }
+            if let rec = book.sourceSwitch, rec.sourceId?.isEmpty == false {
+                Button {
+                    if let reverted = bookStore.revertSourceSwitch(book) {
+                        showMessage("《\(reverted.displayTitle)》已切回「\(reverted.originName ?? "原书源")」", false)
+                    }
+                } label: {
+                    Label("切回原书源「\(rec.originName ?? "上一个书源")」", systemImage: "arrow.uturn.backward")
+                }
             }
         }
     }

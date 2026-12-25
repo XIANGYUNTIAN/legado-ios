@@ -11,6 +11,54 @@ enum BookFormat: String, Codable, CaseIterable {
     case doc
 }
 
+/// 换源记录：切换前的书源信息，用于「切回原书源」（撤销）。
+/// 字段全部可选 / 有默认值，配合 Book 的宽松解码保证旧数据可读。
+struct SourceSwitchRecord: Codable, Equatable {
+    var sourceId: String?
+    var bookUrl: String?
+    var originName: String?
+    var chapterIndex: Int = 0
+    var chapterTitle: String?
+    var totalChapterCount: Int?
+    /// 切换前当前章的页内字符偏移（分页模式定位用）
+    var pageOffset: Int?
+    var switchedAt: Date = Date()
+    /// 是否为失效书源自动切换
+    var automatic: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case sourceId, bookUrl, originName, chapterIndex, chapterTitle
+        case totalChapterCount, pageOffset, switchedAt, automatic
+    }
+
+    init(sourceId: String?, bookUrl: String?, originName: String?, chapterIndex: Int,
+         chapterTitle: String?, totalChapterCount: Int?, pageOffset: Int?,
+         switchedAt: Date = Date(), automatic: Bool = false) {
+        self.sourceId = sourceId
+        self.bookUrl = bookUrl
+        self.originName = originName
+        self.chapterIndex = chapterIndex
+        self.chapterTitle = chapterTitle
+        self.totalChapterCount = totalChapterCount
+        self.pageOffset = pageOffset
+        self.switchedAt = switchedAt
+        self.automatic = automatic
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sourceId = try? c.decodeIfPresent(String.self, forKey: .sourceId)
+        bookUrl = try? c.decodeIfPresent(String.self, forKey: .bookUrl)
+        originName = try? c.decodeIfPresent(String.self, forKey: .originName)
+        chapterIndex = (try? c.decodeIfPresent(Int.self, forKey: .chapterIndex)) ?? 0
+        chapterTitle = try? c.decodeIfPresent(String.self, forKey: .chapterTitle)
+        totalChapterCount = try? c.decodeIfPresent(Int.self, forKey: .totalChapterCount)
+        pageOffset = try? c.decodeIfPresent(Int.self, forKey: .pageOffset)
+        switchedAt = (try? c.decodeIfPresent(Date.self, forKey: .switchedAt)) ?? Date()
+        automatic = (try? c.decodeIfPresent(Bool.self, forKey: .automatic)) ?? false
+    }
+}
+
 /// 书架书籍实体（对应 legado 的本地书籍 + 远程下载书籍）
 ///
 /// 自定义 Decodable：新增字段（阅读进度）在旧版 bookshelf.json 中不存在，
@@ -40,6 +88,16 @@ struct Book: Identifiable, Codable, Equatable {
     var lastChapterIndex: Int = 0
     /// 阅读进度：最近阅读时间
     var lastReadAt: Date?
+    /// 阅读进度：当前章标题（替换规则之前的原始标题；换源时按标题对齐进度）
+    var lastChapterTitle: String?
+    /// 当前书源目录章节数（换源时按比例回退对齐）
+    var totalChapterCount: Int?
+    /// 最初加入书架时的书源（多次换源后仍保留，便于溯源）
+    var originalSourceId: String?
+    /// 最近一次换源前的书源（「切回原书源」用）；从未换源为 nil
+    var sourceSwitch: SourceSwitchRecord?
+    /// 用户撤销过自动换源：该书不再自动切源（手动换源后清除）
+    var autoSwitchOptOut: Bool = false
 
     var displayTitle: String { title.isEmpty ? "未命名" : title }
 
@@ -54,6 +112,7 @@ struct Book: Identifiable, Codable, Equatable {
     case sourceId, bookUrl, originName
     case coverRemoteURL
     case lastChapterIndex, lastReadAt
+    case lastChapterTitle, totalChapterCount, originalSourceId, sourceSwitch, autoSwitchOptOut
 }
 
     /// 显式成员初始化器（自定义 init(from:) 后合成成员初始化器被抑制，需手动补回）
@@ -115,5 +174,10 @@ struct Book: Identifiable, Codable, Equatable {
         coverRemoteURL = try? c.decodeIfPresent(String.self, forKey: .coverRemoteURL)
         lastChapterIndex = (try? c.decodeIfPresent(Int.self, forKey: .lastChapterIndex)) ?? 0
         lastReadAt = try? c.decodeIfPresent(Date.self, forKey: .lastReadAt)
+        lastChapterTitle = try? c.decodeIfPresent(String.self, forKey: .lastChapterTitle)
+        totalChapterCount = try? c.decodeIfPresent(Int.self, forKey: .totalChapterCount)
+        originalSourceId = try? c.decodeIfPresent(String.self, forKey: .originalSourceId)
+        sourceSwitch = (try? c.decodeIfPresent(SourceSwitchRecord.self, forKey: .sourceSwitch)) ?? nil
+        autoSwitchOptOut = (try? c.decodeIfPresent(Bool.self, forKey: .autoSwitchOptOut)) ?? false
     }
 }

@@ -29,6 +29,9 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Logic tests (source-switch title alignment)
+        run: bash tools/title_align_harness/run.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
