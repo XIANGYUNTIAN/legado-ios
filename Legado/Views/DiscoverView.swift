@@ -6,12 +6,16 @@ import SwiftUI
 // 点书源卡片展开分类标签（legado ExploreKind），点分类进入分页书籍列表。
 // exploreUrl 支持 `分类::地址`（多行 / && 分隔）、JSON 数组、@js: / <js> 脚本三种写法，
 // 分类解析在后台线程执行并按书源缓存在内存中（ExploreService）。
+//
+// 顶部筛选按内容大类（BookSource.contentCategory）：全部 / 小说 / 漫画 / 有声 / 影视 / 成人 / 其他，
+// 只显示至少有 1 个书源的类别并带数量；每行仍显示书源原始分组名。上次选择的类别持久化。
 
 struct DiscoverView: View {
     @EnvironmentObject private var sourceStore: BookSourceStore
 
     @State private var query = ""
-    @State private var selectedGroup: String? = nil
+    /// 上次选择的内容大类（BookSourceCategory.rawValue；空串 = 全部）
+    @AppStorage("discover.selectedCategory") private var selectedCategoryRaw: String = ""
     /// 已展开的书源（bookSourceUrl）
     @State private var expanded: Set<String> = []
     /// 已解析的分类（bookSourceUrl → 分类）
@@ -39,23 +43,31 @@ struct DiscoverView: View {
         return g.isEmpty ? "未分组" : g
     }
 
-    private var groups: [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for s in exploreSources {
-            let g = groupName(s)
-            if !seen.contains(g) {
-                seen.insert(g)
-                result.append(g)
-            }
-        }
-        return result
+    /// 各内容大类的书源数（基于全部可发现书源，不随搜索变化）
+    private var categoryCounts: [BookSourceCategory: Int] {
+        var counts: [BookSourceCategory: Int] = [:]
+        for s in exploreSources { counts[s.contentCategory, default: 0] += 1 }
+        return counts
+    }
+
+    /// 至少有 1 个书源的类别，按固定顺序
+    private var availableCategories: [BookSourceCategory] {
+        let counts = categoryCounts
+        return BookSourceCategory.allCases.filter { (counts[$0] ?? 0) > 0 }
+    }
+
+    /// 实际生效的类别：持久化的选择已无书源（书源被删 / 禁用）时退回「全部」
+    private var selectedCategory: BookSourceCategory? {
+        guard let c = BookSourceCategory(rawValue: selectedCategoryRaw),
+              (categoryCounts[c] ?? 0) > 0 else { return nil }
+        return c
     }
 
     private var filtered: [BookSource] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let category = selectedCategory
         return exploreSources.filter { s in
-            if let g = selectedGroup, groupName(s) != g { return false }
+            if let c = category, s.contentCategory != c { return false }
             if q.isEmpty { return true }
             return s.bookSourceName.lowercased().contains(q)
                 || s.bookSourceUrl.lowercased().contains(q)
@@ -66,8 +78,8 @@ struct DiscoverView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: LGDesign.Spacing.md) {
-                if groups.count > 1 {
-                    groupChips
+                if availableCategories.count > 1 {
+                    categoryChips
                 }
                 LazyVStack(spacing: LGDesign.Spacing.sm) {
                     ForEach(filtered) { source in
@@ -101,14 +113,20 @@ struct DiscoverView: View {
         }
     }
 
-    // MARK: - 分组筛选
+    // MARK: - 内容大类筛选
 
-    private var groupChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    private var categoryChips: some View {
+        let counts = categoryCounts
+        let current = selectedCategory
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: LGDesign.Spacing.sm) {
-                chip("全部", selected: selectedGroup == nil) { selectedGroup = nil }
-                ForEach(groups, id: \.self) { g in
-                    chip(g, selected: selectedGroup == g) { selectedGroup = g }
+                chip("全部 \(exploreSources.count)", selected: current == nil) {
+                    selectedCategoryRaw = ""
+                }
+                ForEach(availableCategories) { c in
+                    chip("\(c.title) \(counts[c] ?? 0)", selected: current == c) {
+                        selectedCategoryRaw = c.rawValue
+                    }
                 }
             }
         }
@@ -248,12 +266,6 @@ struct DiscoverView: View {
     }
 
     private func icon(for source: BookSource) -> String {
-        if source.isVideoLike { return "play.rectangle" }
-        if source.isComicLike { return "photo.on.rectangle" }
-        switch source.bookSourceType {
-        case .audio: return "headphones"
-        case .file: return "doc"
-        default: return "book"
-        }
+        source.contentCategory.systemImage
     }
 }
