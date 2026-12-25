@@ -328,7 +328,7 @@ enum SearchCoordinator {
         let request: AnalyzedUrl = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<AnalyzedUrl, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let headers = AnalyzeUrl.sourceHeaders(source.header, engine: engine)
+                    let headers = AnalyzeUrl.sourceHeaders(for: source, engine: engine)
                     cont.resume(returning: try AnalyzeUrl.analyze(
                         rawSearchURL, key: keyword, page: 1,
                         baseUrl: source.bookSourceUrl, headers: headers, engine: engine

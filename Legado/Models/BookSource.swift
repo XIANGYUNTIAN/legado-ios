@@ -176,6 +176,9 @@ struct BookSource: Codable, Identifiable, Equatable {
     var loginInfo: [String: String]?
     var jsLib: String?
     var concurrentRate: String?
+    /// legado enabledCookieJar：自动保存响应 Cookie（缺省 nil 按 legado 默认视为开启）。
+    /// 关闭时响应 Set-Cookie 不落盘，已保存的 Cookie（登录 / JS setCookie）仍随请求发送。
+    var enabledCookieJar: Bool?
     var exploreUrl: String?
     /// 搜索地址（legado 书源 JSON 的 searchUrl，含 {{key}} 占位符）
     var searchUrl: String?
@@ -333,7 +336,7 @@ struct BookSource: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case bookSourceUrl, bookSourceName, bookSourceGroup, bookSourceType
         case bookSourceComment, enabled, enabledExplore
-        case header, loginUrl, variable, loginInfo, jsLib, concurrentRate, exploreUrl, searchUrl, lastUpdateTime
+        case header, loginUrl, variable, loginInfo, jsLib, concurrentRate, enabledCookieJar, exploreUrl, searchUrl, lastUpdateTime
         case ruleSearch, ruleBookInfo, ruleToc, ruleContent, ruleExplore
     }
 
@@ -355,17 +358,33 @@ struct BookSource: Codable, Identifiable, Equatable {
         loginInfo = Self.lenientStringMap(c, .loginInfo)
         jsLib = Self.lenientString(c, .jsLib)
         concurrentRate = Self.lenientString(c, .concurrentRate)
+        if c.contains(.enabledCookieJar), (try? c.decodeNil(forKey: .enabledCookieJar)) == false {
+            enabledCookieJar = Self.lenientBool(c, .enabledCookieJar, default: true)
+        }
         exploreUrl = Self.lenientString(c, .exploreUrl)
         searchUrl = Self.lenientString(c, .searchUrl)
         lastUpdateTime = Self.lenientInt64(c, .lastUpdateTime)
-        ruleSearch = try? c.decodeIfPresent(SourceRuleSet.self, forKey: .ruleSearch)
-        ruleBookInfo = try? c.decodeIfPresent(SourceRuleSet.self, forKey: .ruleBookInfo)
-        ruleToc = try? c.decodeIfPresent(SourceRuleSet.self, forKey: .ruleToc)
-        ruleContent = try? c.decodeIfPresent(SourceRuleSet.self, forKey: .ruleContent)
-        ruleExplore = try? c.decodeIfPresent(SourceRuleSet.self, forKey: .ruleExplore)
+        ruleSearch = Self.lenientRuleSet(c, .ruleSearch)
+        ruleBookInfo = Self.lenientRuleSet(c, .ruleBookInfo)
+        ruleToc = Self.lenientRuleSet(c, .ruleToc)
+        ruleContent = Self.lenientRuleSet(c, .ruleContent)
+        ruleExplore = Self.lenientRuleSet(c, .ruleExplore)
     }
 
     // MARK: - 宽松字段读取
+
+    /// 规则对象宽松解码：对象直接解；部分导出工具（及 legado 旧版数据库导出）把规则对象写成 JSON 字符串
+    /// `"ruleSearch": "{\"bookList\":…}"`，按字符串再解一次；空串 / 空数组视为未设置
+    ///（参考小浣熊 0.1.27 decodeFlexible 修复）
+    private static func lenientRuleSet(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> SourceRuleSet? {
+        if let rules = try? c.decodeIfPresent(SourceRuleSet.self, forKey: key) { return rules }
+        if let text = try? c.decodeIfPresent(String.self, forKey: key) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8) else { return nil }
+            return try? JSONDecoder().decode(SourceRuleSet.self, from: data)
+        }
+        return nil
+    }
 
     private static func lenientString(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> String? {
         if let s = try? c.decodeIfPresent(String.self, forKey: key) { return s }

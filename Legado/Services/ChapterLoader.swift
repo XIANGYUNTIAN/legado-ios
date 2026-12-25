@@ -89,7 +89,7 @@ final class ChapterLoader: @unchecked Sendable {
     /// 书源 header（仅 engineQueue 上调用）
     private func baseHeaders(_ e: RuleEngine) -> [String: String] {
         if let cachedHeaders { return cachedHeaders }
-        let headers = AnalyzeUrl.sourceHeaders(source.header, engine: e)
+        let headers = AnalyzeUrl.sourceHeaders(for: source, engine: e)
         cachedHeaders = headers
         return headers
     }

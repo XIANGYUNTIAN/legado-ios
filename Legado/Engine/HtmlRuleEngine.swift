@@ -494,83 +494,52 @@ final class HtmlRuleEngine {
         return try evaluateElementsChain(body, root: element)
     }
 
-    /// 容器规则组合子求值。
+    /// 容器规则组合子求值（对齐 legado AnalyzeByJSoup.getElements）。
     ///
-    /// 对齐 `RuleEngine.executeChain` 的 && / || / %% 语义（此前容器规则直接调
-    /// `LegadoCssTranslator.translate(forElements:)` 仅按 `@` 切分，组合子被当作非法
-    /// 选择器 → 抛错 → 返回 0 元素，是「热门小说恒为 0 命中」的根因）：
-    /// - 先按 `&&` 切分，各段「覆盖式」求值（与 legado `getElements` 的 & 段清空覆盖一致）；
-    /// - 每段内按 `||` 切分，取首个返回非空元素的备选；
-    /// - 备选内若含 `%%`（字段 zip 用，容器极少出现）：元素列表无 zip 语义，取各子段元素并集，避免误判 0 命中。
-    ///
-    /// 已剥离 `@css:` / `@@` 前缀的 body 传入。单段（无组合子）路径与旧实现完全等价。
+    /// - 整条规则只按**顶层首个出现**的组合子类型切分，各段都以同一 root 求值；
+    /// - `&&`：各段元素依次合并；`||`：取首个非空段；`%%`：按第一段的条目数交错合并（a1, b1, a2, b2…）；
+    /// - 段内混写其它组合子时递归切分。
+    /// 旧实现把 `&&` 当「覆盖」（只留最后一段）、`%%` 当并集，与 legado 不一致（小浣熊 0.1.27「规则回退」同类修复）。
+    /// 已剥离 `@css:` / `@@` 前缀的 body 传入。单段（无组合子）路径与旧实现等价。
     private func evaluateElementsChain(_ rule: String, root: Element) throws -> [Element] {
         let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        var result: [Element] = []
+        guard let op = RuleSplitter.firstTopLevelOperator(trimmed) else {
+            let sub = try LegadoCssTranslator.translate(trimmed, forElements: true)
+            return try LegadoCssTranslator.elements(sub, root: root)
+        }
+
+        var lists: [[Element]] = []
         var lastError: Error?
-
-        for andPart in RuleSplitter.splitBalanced(trimmed, by: "&&") {
-            let andTrim = andPart.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !andTrim.isEmpty else { continue }
-
-            var partResult: [Element] = []
-            var partError: Error?
-
-            for orAlt in RuleSplitter.splitBalanced(andTrim, by: "||") {
-                let orTrim = orAlt.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !orTrim.isEmpty else { continue }
-
-                let mergeParts = RuleSplitter.splitBalanced(orTrim, by: "%%")
-                if mergeParts.count > 1 {
-                    // %% 在容器规则中极少出现：元素列表无 zip 语义，取各子段并集。
-                    var merged: [Element] = []
-                    var mergeError: Error?
-                    for mergePart in mergeParts {
-                        let mTrim = mergePart.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !mTrim.isEmpty else { continue }
-                        do {
-                            let sub = try LegadoCssTranslator.translate(mTrim, forElements: true)
-                            merged.append(contentsOf: try LegadoCssTranslator.elements(sub, root: root))
-                        } catch { mergeError = error }
-                    }
-                    if !merged.isEmpty {
-                        partResult = merged
-                        partError = nil
-                        break
-                    } else if let err = mergeError {
-                        partError = err
-                    }
-                    continue
+        for part in RuleSplitter.splitBalanced(trimmed, by: op) {
+            let partTrim = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !partTrim.isEmpty else { continue }
+            do {
+                let els = try evaluateElementsChain(partTrim, root: root)
+                if !els.isEmpty {
+                    lists.append(els)
+                    if op == "||" { break }
                 }
-
-                do {
-                    let sub = try LegadoCssTranslator.translate(orTrim, forElements: true)
-                    let els = try LegadoCssTranslator.elements(sub, root: root)
-                    if !els.isEmpty {
-                        partResult = els
-                        partError = nil
-                        break
-                    }
-                } catch {
-                    partError = error
-                }
-            }
-
-            if partResult.isEmpty {
-                if let err = partError { lastError = err }
-                result = []
-            } else {
-                result = partResult
-                lastError = nil
+            } catch {
+                lastError = error
             }
         }
 
-        if result.isEmpty, let err = lastError {
-            throw err
+        if lists.isEmpty {
+            if let lastError { throw lastError }
+            return []
         }
-        return result
+        if op == "%%", let first = lists.first {
+            var output: [Element] = []
+            for index in first.indices {
+                for list in lists where index < list.count {
+                    output.append(list[index])
+                }
+            }
+            return output
+        }
+        return lists.flatMap { $0 }
     }
 
     /// 字段规则求值（以 root 为上下文）：选择器链 + 抽取器。
