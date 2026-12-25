@@ -317,9 +317,56 @@ enum ExploreService {
         let (html, pageURL) = try await ExploreService.fetch(finalRequest)
         if Task.isCancelled { return [] }
 
-        return try await ExploreService.onBackground { () throws -> [ExploredBook] in
-            engine.setBaseUrl(pageURL.absoluteString)
-            return try ExploreService.extract(html: html, rules: rules, source: source, base: pageURL, engine: engine)
+        let firstError: Error
+        var originalWasEmpty = false
+        do {
+            let books = try await ExploreService.onBackground { () throws -> [ExploredBook] in
+                engine.setBaseUrl(pageURL.absoluteString)
+                return try ExploreService.extract(html: html, rules: rules, source: source, base: pageURL, engine: engine)
+            }
+            if !books.isEmpty || page > 1 || finalRequest.useWebView { return books }
+            firstError = RuleError.emptyResult
+            originalWasEmpty = true
+        } catch {
+            // 只有「选择器没命中 / 没条目」才值得渲染重试；JS 语法错误等换 WebView 也不会好
+            guard page == 1, !finalRequest.useWebView, Self.isNoMatch(error) else { throw error }
+            firstError = error
+        }
+
+        // 渲染兜底：不少影视站列表由 JS 渲染，或首访先下发 JS 验证页（种 Cookie 后刷新），
+        // 直连拿到的 HTML 里没有列表 → CSS 选择器零命中。用隐藏 WKWebView 真实加载一次
+        //（共享 App Cookie、执行页面 JS），拿渲染后的 DOM 再按同一规则解析。
+        if Task.isCancelled { return [] }
+        let rendered = await WebViewHtmlFetcher.html(
+            url: finalRequest.url, method: finalRequest.method, body: finalRequest.body,
+            headers: finalRequest.headers, webJs: nil, timeout: 15
+        )
+        if Task.isCancelled { return [] }
+        guard !rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if originalWasEmpty { return [] }
+            throw firstError
+        }
+        let retried = try? await ExploreService.onBackground { () throws -> [ExploredBook] in
+            engine.setBaseUrl(finalRequest.url.absoluteString)
+            return try ExploreService.extract(html: rendered, rules: rules, source: source,
+                                              base: finalRequest.url, engine: engine)
+        }
+        if let retried, !retried.isEmpty { return retried }
+        if originalWasEmpty && !ChallengeDetector.looksLikeChallenge(html) { return [] }
+        if ChallengeDetector.looksLikeChallenge(html) || ChallengeDetector.looksLikeChallenge(rendered) {
+            throw RuleError.ruleFailed("站点返回了验证 / 反爬页面（需在浏览器里先打开一次站点通过验证）。\n原错误：\(firstError.localizedDescription)")
+        }
+        throw firstError
+    }
+
+    /// 是否属于「规则没命中」类错误（可用 WebView 渲染重试）
+    private static func isNoMatch(_ error: Error) -> Bool {
+        guard let rule = error as? RuleError else { return false }
+        switch rule {
+        case .emptyResult: return true
+        case .ruleFailed(let reason):
+            return reason.contains("未匹配") || reason.contains("没有") || reason.contains("未返回")
+        default: return false
         }
     }
 

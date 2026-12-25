@@ -35,6 +35,10 @@ final class RuleEngine {
 
     private let jsBridge = JsJavaBridge()
 
+    /// 最近一次未捕获 JS 异常（exceptionHandler 写入，每次求值前清空）
+    final class ExceptionBox { var message: String? }
+    private let lastExceptionBox = ExceptionBox()
+
     #if canImport(JavaScriptCore)
     private var jsContext: JSContext?
     #endif
@@ -42,9 +46,13 @@ final class RuleEngine {
     init() {
         #if canImport(JavaScriptCore)
         let context = JSContext()
-        context?.exceptionHandler = { _, exception in
+        // 自定义 exceptionHandler 会让 context.exception 不再被赋值——旧实现因此把所有
+        // 未捕获的 JS 异常（如 `Packages.org.jsoup` 未定义的 TypeError）吞掉，表现为笼统的
+        // 「规则求值为空」。这里记下最后一次异常，求值结果为空时据此抛出真实原因。
+        context?.exceptionHandler = { [weak box = lastExceptionBox] _, exception in
             if let message = exception?.toString() {
                 print("[RuleEngine] JS 异常: \(message)")
+                box?.message = message
             }
         }
         jsBridge.engine = self
@@ -52,6 +60,8 @@ final class RuleEngine {
         context?.setObject(jsBridge, forKeyedSubscript: "java" as NSString)
         // legado 全局 cache 对象（CacheManager：put / get / putMemory / getFromMemory …）
         context?.setObject(JsCache(), forKeyedSubscript: "cache" as NSString)
+        // legado Rhino 可直接调用的 Jsoup（Packages.org.jsoup.Jsoup.parse 等），由 contextHelpers 挂到 Packages.org
+        context?.setObject(JsJsoupFactory(), forKeyedSubscript: "__legadoJsoup" as NSString)
         jsContext = context
         #endif
     }
@@ -143,6 +153,7 @@ final class RuleEngine {
         setupJSContext(context, content: jsContent ?? "", result: result)
         // URL 场景沿用全局求值（完成值即地址）；脚本无法作为程序解析（顶层 return）时退回函数包装
         let code = Self.rewriteJavaIdioms(js)
+        lastExceptionBox.message = nil
         let value = isValidProgram(context, code)
             ? context.evaluateScript(code)
             : context.evaluateScript("(function(){ \(code)\n})()")
@@ -780,6 +791,10 @@ final class RuleEngine {
     function webView(a,b,c){ try{ return java.webView(b, c); }catch(e){ return ''; } }
     function startBrowser(a,b){ try{ return java.startBrowser(a, b); }catch(e){ return ''; } }
     var Packages = { java: { net: { URLDecoder: { decode: function(s){ try{ return decodeURIComponent(s); }catch(e){ return s; } } } } } };
+    if (typeof __legadoJsoup !== 'undefined') {
+      Packages.org = { jsoup: { Jsoup: __legadoJsoup } };
+      if (typeof org === 'undefined') { var org = Packages.org; }
+    }
     """
 
     /// Java 语义兼容垫片（参考六阅 1.0.7 的书源兼容修复）：
@@ -919,12 +934,18 @@ final class RuleEngine {
     }
 
     private func evaluateJSInContext(_ context: JSContext, js: String) throws -> Any? {
+        lastExceptionBox.message = nil
         let value = runScriptForCompletion(context, Self.rewriteJavaIdioms(js))
         if let exception = context.exception {
             context.exception = nil
             throw RuleError.jsError(exception.toString())
         }
         guard let value = value, !value.isUndefined, !value.isNull else {
+            // 未捕获异常导致无返回值：报出真实原因，而不是笼统的「规则求值为空」
+            if let message = lastExceptionBox.message {
+                lastExceptionBox.message = nil
+                throw RuleError.jsError(message)
+            }
             return nil
         }
         // 保留数组 / 字典类型：BookListAnalyzer.items 需要按元素拆分，

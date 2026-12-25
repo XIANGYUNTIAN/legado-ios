@@ -152,6 +152,22 @@ final class NetworkService: ObservableObject {
         self.backupSession = URLSession(configuration: config, delegate: TrustAllDelegate(), delegateQueue: nil)
     }
 
+    /// 一次性会话：ephemeral（独立连接池 / 不落盘），只带 Safari 真实会发的几个头。
+    /// Cookie 仍由 attemptRequest 显式附加，响应 Cookie 由 CookieStore.captureResponse 保存。
+    private static func makeFreshSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = defaultTimeout
+        config.timeoutIntervalForResource = defaultTimeout
+        config.waitsForConnectivity = false
+        config.httpCookieStorage = HTTPCookieStorage.shared
+        config.httpAdditionalHeaders = [
+            "User-Agent": iPhoneUA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh-Hans;q=0.9",
+        ]
+        return URLSession(configuration: config, delegate: TrustAllDelegate(), delegateQueue: nil)
+    }
+
     // MARK: - 证书信任委托
 
     /// 信任所有服务器证书。书源站点的 TLS 证书质量参差，关闭校验使导入 / 搜索
@@ -255,11 +271,14 @@ final class NetworkService: ObservableObject {
         // 偶发掉连接，多轮重试可显著减少「全部失败」。
         for attempt in 0..<3 {
             do {
-                // 第 2、3 次重试切备用会话：全新连接池，不复用被服务端标记失效的连接
-                let useBackup = attempt >= 1
+                // 第 2 次重试切备用会话；第 3 次用一次性全新会话（ephemeral、精简 Safari 头、Connection: close）：
+                // -1005「网络连接已中断」多是复用了被服务端 / 中间设备掐掉的 keep-alive 连接，
+                // 或 WAF 对「Safari UA + Chromium Sec-Ch-Ua」这种不一致指纹直接 reset。
+                //（legado 的 okhttp retryOnConnectionFailure 同样会换新连接重发）
                 return try await attemptRequest(url: url, method: method, body: body,
                                                 headers: headers, timeout: timeout,
-                                                useBackupSession: useBackup)
+                                                useBackupSession: attempt == 1,
+                                                useFreshSession: attempt == 2)
             } catch let error as NetworkError {
                 guard Self.isTransient(error) else { throw error }
                 lastError = error
@@ -285,7 +304,8 @@ final class NetworkService: ObservableObject {
                                 body: Data?,
                                 headers: [String: String]?,
                                 timeout: TimeInterval?,
-                                useBackupSession: Bool = false) async throws -> (Data, HTTPURLResponse) {
+                                useBackupSession: Bool = false,
+                                useFreshSession: Bool = false) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
         request.httpMethod = method.uppercased()
         request.timeoutInterval = timeout ?? Self.defaultTimeout
@@ -325,7 +345,13 @@ final class NetworkService: ObservableObject {
             request.httpShouldHandleCookies = false
         }
 
-        let activeSession = (useBackupSession && backupSession != nil) ? backupSession! : session
+        let freshSession: URLSession? = useFreshSession ? Self.makeFreshSession() : nil
+        if freshSession != nil {
+            request.setValue("close", forHTTPHeaderField: "Connection")
+        }
+        let activeSession = freshSession
+            ?? ((useBackupSession && backupSession != nil) ? backupSession! : session)
+        defer { freshSession?.finishTasksAndInvalidate() }
         let saveCookies = cookieJarEnabled
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Data, HTTPURLResponse), Error>) in
             var id = 0  // 在闭包前声明，供完成回调按 id 注销；实际值在 resume 前写入

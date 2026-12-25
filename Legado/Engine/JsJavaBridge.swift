@@ -635,6 +635,16 @@ private final class ResultBox<T> {
     /// 而是记录「播放意图」交给内置播放器；key 用当前 baseUrl（章节页地址），
     /// 与 VideoReaderView 中 engine.setBaseUrl(u.absoluteString) 对齐。
     /// 旧版缺此方法 → JS 抛 `java.startBrowser is not a function`，整条正文链路中断。
+    /// 地址是否为媒体直链（m3u8 / mp4 / flv …）：用于把 startBrowserAwait 的播放意图交给播放器
+    static func looksLikeMediaURL(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: "##$##").first ?? raw
+        guard let u = URLSanitizer.sanitize(s) else { return false }
+        let path = u.path.lowercased()
+        return [".m3u8", ".mp4", ".flv", ".mpd", ".m4v", ".webm", ".mov", ".mkv"].contains { path.hasSuffix($0) }
+            || path.contains(".m3u8")
+    }
+
     func startBrowser(_ url: String, _ title: String) {
         let target = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
@@ -656,6 +666,12 @@ private final class ResultBox<T> {
     /// 无 UI 附着时降级为直接抓取；批量搜索场景（suppressWebViewUI）同样降级，
     /// 避免 858 源并发时反复弹登录页打断用户（素书卷等源仅需副作用，无需登录）。
     func startBrowserAwait(_ url: String, _ title: String) -> String {
+        // 影视源常把媒体直链交给 startBrowserAwait 播放（如茶杯狐类源刷新后
+        // `java.startBrowserAwait(m3u8, title)`）：记成播放意图交给内置播放器，不弹网页
+        if Self.looksLikeMediaURL(url) {
+            startBrowser(url, title)
+            return ""
+        }
         guard let presenter = Self.webViewPresenter, !Self.suppressWebViewUI else {
             return (try? performSyncRequest(urlString: url, method: "GET", body: nil, headers: [:]).0) ?? ""
         }
