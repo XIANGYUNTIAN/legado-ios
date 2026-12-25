@@ -300,23 +300,41 @@ final class NetworkService: ObservableObject {
                 request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             }
         }
-        headers?.forEach { key, value in
+        // 书源关闭 enabledCookieJar 时 AnalyzeUrl 会带内部标记头：读出后不发给服务器
+        var cookieJarEnabled = true
+        for (key, value) in headers ?? [:] {
+            if key.caseInsensitiveCompare(CookieStore.jarOffHeader) == .orderedSame {
+                cookieJarEnabled = false
+                continue
+            }
             request.setValue(value, forHTTPHeaderField: key)
         }
 
         // 显式附加按域 Cookie。CookieStore 将 Cookie 写入 HTTPCookieStorage.shared，
         // 但隐式自动附带在自定义 session 配置下并非 100% 可靠；起点等需会话 Cookie 的
         // 书源依赖此头，否则搜索/阅读被拒（404/403）。手动设置 Cookie 头会接管自动附带，不重复。
-        let cookie = CookieStore.shared.getCookie(url.absoluteString)
+        // 与书源 header 里手写的 Cookie 合并（同名以手写为准），不再整体覆盖。
+        let stored = CookieStore.shared.getCookie(url.absoluteString)
+        let explicit = request.value(forHTTPHeaderField: "Cookie") ?? ""
+        let cookie = CookieStore.mergeCookieHeaders(stored: stored, explicit: explicit)
         if !cookie.isEmpty {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
+        if !cookieJarEnabled {
+            // legado enabledCookieJar=false：不自动保存响应 Cookie（已存的仍照常发送）
+            request.httpShouldHandleCookies = false
+        }
 
         let activeSession = (useBackupSession && backupSession != nil) ? backupSession! : session
+        let saveCookies = cookieJarEnabled
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Data, HTTPURLResponse), Error>) in
             var id = 0  // 在闭包前声明，供完成回调按 id 注销；实际值在 resume 前写入
             let task = activeSession.dataTask(with: request) { [self] data, response, error in
                 self.unregisterTask(id)
+                // 书源 Cookie 持久化：会话 Cookie 不会被系统写盘，这里另存一份（App 重启后仍保持登录 / 验证状态）
+                if saveCookies, let http = response as? HTTPURLResponse {
+                    CookieStore.shared.captureResponse(http, requestURL: url)
+                }
                 self.handleResponse(data: data, response: response, error: error, url: url, cont: cont)
             }
             id = registerTask(task)

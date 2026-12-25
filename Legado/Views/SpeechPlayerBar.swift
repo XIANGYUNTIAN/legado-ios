@@ -24,6 +24,11 @@ struct SpeechPlayerBar: View {
                             .labelStyle(.titleAndIcon)
                             .monospacedDigit()
                     }
+                } else if let remaining = tts.sleepPausedRemaining {
+                    // 暂停中：倒计时冻结，显示剩余时间
+                    Label(Self.format(remaining), systemImage: "moon.zzz")
+                        .labelStyle(.titleAndIcon)
+                        .monospacedDigit()
                 }
                 if !tts.paragraphs.isEmpty {
                     Text("\(tts.paragraphIndex + 1)/\(tts.paragraphs.count)")
@@ -100,7 +105,7 @@ struct SpeechPlayerBar: View {
                         ForEach(timers, id: \.self) { minutes in
                             Button("\(minutes) 分钟") { tts.setSleepTimer(minutes: minutes) }
                         }
-                        if tts.sleepDeadline != nil {
+                        if tts.hasSleepTimer {
                             Button("取消定时", role: .destructive) { tts.setSleepTimer(minutes: nil) }
                         }
                     }

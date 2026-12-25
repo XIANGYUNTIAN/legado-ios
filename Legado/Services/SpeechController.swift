@@ -27,6 +27,11 @@ final class SpeechController: NSObject, ObservableObject {
     /// 定时停止的截止时间（只在设置 / 取消时发布一次；倒计时由 SpeechPlayerBar 用 TimelineView 自行渲染，
     /// 避免每秒发布导致整个阅读页 body 重算）
     @Published private(set) var sleepDeadline: Date?
+    /// 定时停止在暂停期间冻结的剩余秒数（暂停时倒计时同步暂停，恢复播放后按剩余时间继续；
+    /// 与 sleepDeadline 互斥：运行中只有 deadline，暂停中只有 remaining）
+    @Published private(set) var sleepPausedRemaining: TimeInterval?
+    /// 是否设置了定时停止（运行中或暂停中）
+    var hasSleepTimer: Bool { sleepDeadline != nil || sleepPausedRemaining != nil }
 
     /// 段内朗读进度（章内 UTF-16 偏移）。不走 @Published：按约 40 字节流发布，
     /// 阅读器用 onReceive 跟页，不触发整页重算。
@@ -149,6 +154,8 @@ final class SpeechController: NSObject, ObservableObject {
             synthesizer.pauseSpeaking(at: .word)
         }
         isPlaying = false
+        // 暂停即冻结定时停止的倒计时（参考小浣熊 0.1.27：暂停后倒计时不应继续走完把书停掉）
+        pauseSleepCountdown()
         updateNowPlaying()
     }
 
@@ -160,9 +167,11 @@ final class SpeechController: NSObject, ObservableObject {
         if synthesizer.isPaused, currentUtterance != nil {
             synthesizer.continueSpeaking()
             isPlaying = true
+            resumeSleepCountdown()
         } else if isLoading || paragraphs.isEmpty {
             // 章节还在加载：只记录意图，加载完成后开读
             isPlaying = true
+            resumeSleepCountdown()
         } else {
             // 加载期间暂停过（保留了段内起读点）或段尾间隙暂停：从记录的位置接着读
             speakCurrent(from: utteranceBase + spokenLocation)
@@ -217,16 +226,46 @@ final class SpeechController: NSObject, ObservableObject {
     }
 
     /// 定时停止：minutes 为 nil 取消。只发布一次截止时间，到点由一次性 Timer 停止。
+    /// 暂停状态下设置：只记录时长，恢复播放时才开始倒计时。
     func setSleepTimer(minutes: Int?) {
         cancelSleepTimer()
         guard let minutes, minutes > 0 else { return }
         let interval = TimeInterval(minutes * 60)
+        if isActive && !isPlaying {
+            sleepPausedRemaining = interval
+        } else {
+            scheduleSleepTimer(after: interval)
+        }
+    }
+
+    private func scheduleSleepTimer(after interval: TimeInterval) {
+        sleepTimer?.invalidate()
         sleepDeadline = Date().addingTimeInterval(interval)
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.sleepTimerFired() }
         }
         RunLoop.main.add(timer, forMode: .common)
         sleepTimer = timer
+    }
+
+    /// 暂停：记录剩余时间并停掉 Timer（倒计时冻结）
+    private func pauseSleepCountdown() {
+        guard let deadline = sleepDeadline else { return }
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepDeadline = nil
+        sleepPausedRemaining = max(0, deadline.timeIntervalSinceNow)
+    }
+
+    /// 恢复播放（含暂停中点上一段 / 下一段直接开读）：按剩余时间继续倒计时；剩余已耗尽则立即停止
+    private func resumeSleepCountdown() {
+        guard let remaining = sleepPausedRemaining else { return }
+        sleepPausedRemaining = nil
+        if remaining <= 0.5 {
+            stop()
+        } else {
+            scheduleSleepTimer(after: remaining)
+        }
     }
 
     // MARK: - 内部
@@ -237,12 +276,7 @@ final class SpeechController: NSObject, ObservableObject {
             stop()
         } else {
             // Timer 提前触发（极少见）：按剩余时间补一次
-            let remaining = deadline.timeIntervalSinceNow
-            let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
-                Task { @MainActor in self?.sleepTimerFired() }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            sleepTimer = timer
+            scheduleSleepTimer(after: deadline.timeIntervalSinceNow)
         }
     }
 
@@ -250,6 +284,7 @@ final class SpeechController: NSObject, ObservableObject {
         sleepTimer?.invalidate()
         sleepTimer = nil
         if sleepDeadline != nil { sleepDeadline = nil }
+        if sleepPausedRemaining != nil { sleepPausedRemaining = nil }
     }
 
     private func loadChapter(_ index: Int, paragraph: Int) {
@@ -356,6 +391,8 @@ final class SpeechController: NSObject, ObservableObject {
         currentUtterance = utterance
         synthesizer.speak(utterance)
         isPlaying = true
+        // 暂停中点上一段 / 下一段会直接开读：倒计时必须随之恢复，否则停在暂停时的剩余值不再走（冻结）
+        resumeSleepCountdown()
         updateNowPlaying()
     }
 

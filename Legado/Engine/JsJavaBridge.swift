@@ -354,6 +354,11 @@ private final class ResultBox<T> {
         guard let url = URLSanitizer.sanitize(urlString) ?? URL(string: urlString) else {
             throw JsBridgeError.invalidURL
         }
+        var requestHeaders = headers
+        if source?.enabledCookieJar == false {
+            requestHeaders[CookieStore.jarOffHeader] = "1"
+        }
+        let headers = requestHeaders
         let (data, response) = try runSyncNetwork {
             if method == "POST" || body != nil {
                 return try await NetworkService.shared.fetchDataWithBody(
@@ -521,7 +526,7 @@ private final class ResultBox<T> {
     /// 不在此处求值 JS（避免在同一 JSContext 内重入改写 result 等全局绑定）。
     private func analyzedRequest(_ rule: String, extraHeaders: [String: String]) throws -> JsResponse {
         let base = baseUrl.isEmpty ? (source?.bookSourceUrl ?? "") : baseUrl
-        var headers = AnalyzeUrl.sourceHeaders(source?.header, engine: nil)
+        var headers = AnalyzeUrl.sourceHeaders(for: source, engine: nil)
         for (key, value) in extraHeaders { headers[key] = value }
         let analyzed = try AnalyzeUrl.analyze(rule, key: nil, page: nil, baseUrl: base, headers: headers, engine: nil)
         let (text, headerMap, code) = try performSyncRequest(

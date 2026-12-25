@@ -45,6 +45,49 @@ enum RuleSplitter {
         return parts
     }
 
+    /// legado RuleAnalyzer.splitRule("&&", "||", "%%") 语义：一条规则只按**顶层首个出现**的组合子类型切分
+    /// （`&&` 合并全部结果、`||` 取首个非空、`%%` 交错合并）。返回 nil 表示无顶层组合子。
+    /// 括号 [] () {} 内与引号内的符号不算（JSONPath 过滤器 `[?(@.a && @.b)]`、`{{js || x}}` 等）。
+    static func firstTopLevelOperator(_ text: String) -> String? {
+        firstTopLevel(in: text, among: ["&&", "||", "%%"])?.token
+    }
+
+    /// 顶层首个 `##` 的起点：`##` 之后是整条规则的替换段（legado 先切 `##` 再切组合子），
+    /// 不能被 `||` / `&&` 拆进某一个备选里。
+    static func topLevelReplaceStart(_ text: String) -> String.Index? {
+        firstTopLevel(in: text, among: ["##"])?.index
+    }
+
+    private static func firstTopLevel(in text: String, among tokens: [String]) -> (token: String, index: String.Index)? {
+        var depth = 0
+        var quote: Character? = nil
+        var index = text.startIndex
+        while index < text.endIndex {
+            let character = text[index]
+            if let activeQuote = quote {
+                if character == activeQuote { quote = nil }
+            } else {
+                switch character {
+                case "'", "\"":
+                    quote = character
+                case "[", "(", "{":
+                    depth += 1
+                case "]", ")", "}":
+                    depth = max(0, depth - 1)
+                default:
+                    if depth == 0 {
+                        let rest = text[index...]
+                        for token in tokens where rest.hasPrefix(token) {
+                            return (token, index)
+                        }
+                    }
+                }
+            }
+            index = text.index(after: index)
+        }
+        return nil
+    }
+
     /// 提取 @put:{"k":"v"} 并从规则串中移除（对应 splitPutRule）
     static func extractPutRules(_ rule: inout String) -> [(key: String, value: String)] {
         var result: [(key: String, value: String)] = []

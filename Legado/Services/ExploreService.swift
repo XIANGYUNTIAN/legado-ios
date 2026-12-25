@@ -304,7 +304,7 @@ enum ExploreService {
         engine.setChapter(title: nil, nextUrl: nil)
 
         let request: AnalyzedUrl = try await ExploreService.onBackground { () throws -> AnalyzedUrl in
-            let headers = AnalyzeUrl.sourceHeaders(source.header, engine: engine)
+            let headers = AnalyzeUrl.sourceHeaders(for: source, engine: engine)
             return try AnalyzeUrl.analyze(kindUrl, key: nil, page: page,
                                           baseUrl: source.bookSourceUrl,
                                           headers: headers, engine: engine)

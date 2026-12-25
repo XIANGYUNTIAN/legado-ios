@@ -262,7 +262,7 @@ enum AnalyzeUrl {
     }
 
     /// 与 `{{` 配对的 `}}`（跳过内部嵌套的 `{…}`，如 `{{JSON.stringify({a:1})}}`）
-    private static func matchingTemplateEnd(_ text: Substring) -> Range<Substring.Index>? {
+    static func matchingTemplateEnd(_ text: Substring) -> Range<Substring.Index>? {
         var depth = 0
         var index = text.startIndex
         while index < text.endIndex {
@@ -547,6 +547,16 @@ enum AnalyzeUrl {
     }
 
     // MARK: 书源 header
+
+    /// 书源请求头 + Cookie 策略：`enabledCookieJar == false` 时附带 `CookieStore.jarOffHeader` 内部标记，
+    /// NetworkService 据此不保存响应 Cookie（标记不会发给服务器）。
+    static func sourceHeaders(for source: BookSource?, engine: RuleEngine?) -> [String: String] {
+        var headers = sourceHeaders(source?.header, engine: engine)
+        if source?.enabledCookieJar == false {
+            headers[CookieStore.jarOffHeader] = "1"
+        }
+        return headers
+    }
 
     /// 书源 header 字段 → 请求头。支持 JSON（宽松）与 `@js:` / `<js>` 动态 header（legado getHeaderMap）。
     static func sourceHeaders(_ raw: String?, engine: RuleEngine?) -> [String: String] {

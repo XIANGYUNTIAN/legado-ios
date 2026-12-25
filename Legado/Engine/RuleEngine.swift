@@ -289,29 +289,72 @@ final class RuleEngine {
         return segments
     }
 
-    /// && 链执行（对应 getString 的 splitRule("&&") 主循环）
+    /// 组合子求值（对应 legado AnalyzeByJSoup / AnalyzeByJSonPath 的 splitRule("&&", "||", "%%") 主循环）。
+    ///
+    /// legado 语义（小浣熊 0.1.27「规则回退」同类修复）：
+    /// - 整条规则只按**顶层首个出现**的组合子类型切分；各段都以**同一个输入**求值（不是管道）；
+    /// - `&&`：所有非空结果按顺序合并；`||`：取首个非空结果（空串 / null / 全空列表都算空，继续回退）；
+    ///   `%%`：按第一个结果的条目数交错合并（a1, b1, a2, b2…）；
+    /// - `##替换` 属于整条规则：先在顶层切出，再拼回每一段（旧实现 `a||b##x` 只有 b 会被替换）；
+    /// - 含 `{{}}` / `@get:{}` / `$N` 的规则在 legado 是 Regex 字面量模式，不做组合子切分。
+    /// 段内若还有别的组合子（混写），递归按其首个类型继续切分。单段一个异常不影响其它段；
+    /// 全部为空且有异常时抛出第一个异常。
     private func executeChain(_ text: String, input: Any?, content: String) throws -> Any? {
-        var result = input
-        for part in RuleSplitter.splitBalanced(text, by: "&&") {
-            var partResult: Any?
-            for alternative in RuleSplitter.splitBalanced(part, by: "||") {
-                let mergeParts = RuleSplitter.splitBalanced(alternative, by: "%%")
-                if mergeParts.count > 1 {
-                    var lists: [[String]] = []
-                    for mergePart in mergeParts {
-                        lists.append(stringList(try applyRule(mergePart, input: result, content: content)))
-                    }
-                    partResult = zipMerge(lists)
-                } else {
-                    partResult = try applyRule(alternative, input: result, content: content)
-                }
-                if !isEmptyValue(partResult) {
-                    break
-                }
-            }
-            result = partResult
+        var base = text
+        var suffix = ""
+        if let replaceStart = RuleSplitter.topLevelReplaceStart(text) {
+            base = String(text[..<replaceStart])
+            suffix = String(text[replaceStart...])
         }
-        return result
+        guard let op = RuleSplitter.firstTopLevelOperator(base), !isTemplateLiteralRule(base) else {
+            return try applyRule(text, input: input, content: content)
+        }
+        var results: [Any] = []
+        var firstError: Error?
+        for part in RuleSplitter.splitBalanced(base, by: op) {
+            if part.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            let value: Any?
+            do {
+                value = try executeChain(part + suffix, input: input, content: content)
+            } catch {
+                if firstError == nil { firstError = error }
+                continue
+            }
+            guard let value, !isEmptyValue(value) else { continue }
+            results.append(value)
+            if op == "||" { break }
+        }
+        if results.isEmpty {
+            if let firstError { throw firstError }
+            return nil
+        }
+        if results.count == 1 { return results[0] }
+        if op == "%%" {
+            return interleave(results.map { stringList($0) })
+        }
+        // && ：合并（列表展开，单值追加）
+        var merged: [Any] = []
+        for value in results {
+            if let list = value as? [Any] {
+                merged.append(contentsOf: list)
+            } else {
+                merged.append(value)
+            }
+        }
+        return merged
+    }
+
+    /// legado evalMatcher：含 `@get:{` / `{{` / `$N` 的规则整体是 Regex 字面量模板，`&&` / `||` 只是文本
+    private func isTemplateLiteralRule(_ rule: String) -> Bool {
+        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        // 显式模式前缀的规则交给对应解析器切分组合子
+        if lower.hasPrefix("@css:") || lower.hasPrefix("@xpath:") || lower.hasPrefix("@json:")
+            || trimmed.hasPrefix("@@") || trimmed.hasPrefix("$.") || trimmed.hasPrefix("$[") {
+            return false
+        }
+        if firstTemplateStart(trimmed) != nil { return true }
+        return containsGroupReference(trimmed)
     }
 
     /// 单条规则求值（对应 SourceRule + getString 主循环）
@@ -895,35 +938,53 @@ final class RuleEngine {
                                     content: String,
                                     substituteGroups: Bool) throws -> String {
         var output = template
-        var guardCount = 0
 
-        // @get:{key}
-        while let range = output.range(of: "@get:\\{[^}]+?\\}", options: .regularExpression) {
-            let token = String(output[range])
-            let key = token
-                .replacingOccurrences(of: "@get:{", with: "")
-                .replacingOccurrences(of: "}", with: "")
-            output.replaceSubrange(range, with: get(key))
-            guardCount += 1
-            if guardCount > 50 { break }
+        // @get:{key}：单趟回填，回填出来的值不再参与扫描
+        //（旧实现每次从头 range(of:)，值里若含 `@get:{` / `{{` 会被二次求值，且最多 50 次）
+        if output.contains("@get:{") {
+            var rendered = ""
+            var rest = Substring(output)
+            while let open = rest.range(of: "@get:{") {
+                rendered += rest[..<open.lowerBound]
+                let after = rest[open.upperBound...]
+                guard let close = after.firstIndex(of: "}") else {
+                    rendered += rest[open.lowerBound...]
+                    rest = Substring("")
+                    break
+                }
+                rendered += get(String(after[..<close]))
+                rest = after[after.index(after: close)...]
+            }
+            rendered += rest
+            output = rendered
         }
 
-        // {{js}} 或 {{嵌套规则}}
-        guardCount = 0
-        while let range = output.range(of: "\\{\\{[\\w\\W]*?\\}\\}", options: .regularExpression) {
-            let token = String(output[range])
-            let inner = String(token.dropFirst(2).dropLast(2))
-            let trimmed = inner.trimmingCharacters(in: .whitespacesAndNewlines)
-            let replacement: String
-            if trimmed.hasPrefix("@") || trimmed.hasPrefix("$.") || trimmed.hasPrefix("$[") || trimmed.hasPrefix("//") {
-                // 嵌套规则：带 input 求值（per-element 时按元素回填）
-                replacement = try getString(trimmed, content: content, input: input)
-            } else {
-                replacement = stringValue(try evalJS(inner, result: input, content: content))
+        // {{js}} 或 {{嵌套规则}}：单趟扫描 + 花括号配对找 `}}`
+        //（旧正则 `\{\{[\w\W]*?\}\}` 遇到 `{{ JSON.stringify({a:1})}}` 会在内部 `}}` 处截断；
+        //  回填值里出现的 `{{` 也会被当模板再求值）
+        if output.contains("{{") {
+            var rendered = ""
+            var rest = Substring(output)
+            while let open = rest.range(of: "{{") {
+                rendered += rest[..<open.lowerBound]
+                let after = rest[open.upperBound...]
+                guard let close = AnalyzeUrl.matchingTemplateEnd(after) else {
+                    rendered += rest[open.lowerBound...]
+                    rest = Substring("")
+                    break
+                }
+                let inner = String(after[..<close.lowerBound])
+                let trimmed = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("@") || trimmed.hasPrefix("$.") || trimmed.hasPrefix("$[") || trimmed.hasPrefix("//") {
+                    // 嵌套规则：带 input 求值（per-element 时按元素回填）
+                    rendered += try getString(trimmed, content: content, input: input)
+                } else {
+                    rendered += stringValue(try evalJS(inner, result: input, content: content))
+                }
+                rest = after[close.upperBound...]
             }
-            output.replaceSubrange(range, with: replacement)
-            guardCount += 1
-            if guardCount > 50 { break }
+            rendered += rest
+            output = rendered
         }
 
         // $1..$99 正则分组回填（makeUpRule：result 为 List 时按分组回填；
@@ -986,29 +1047,31 @@ final class RuleEngine {
         return text.isEmpty ? [] : text.components(separatedBy: "\n")
     }
 
+    /// 回退判空（`||`）：nil、JSON null、空串、元素全为空的列表都算空（旧实现 `[""]` / `[null]` 算非空，
+    /// 导致首选规则命中空字段时不再尝试后面的备选）
     private func isEmptyValue(_ value: Any?) -> Bool {
         switch value {
         case nil:
             return true
+        case is NSNull:
+            return true
         case let text as String:
             return text.isEmpty
         case let list as [Any]:
-            return list.isEmpty
+            return list.allSatisfy { isEmptyValue($0) }
         default:
             return false
         }
     }
 
-    /// %% 交错合并：多个列表按索引拼接（对应 legado 的 zip 合并）
-    private func zipMerge(_ lists: [[String]]) -> [String] {
-        guard !lists.isEmpty else { return [] }
-        let count = lists.map { $0.count }.max() ?? 0
+    /// %% 交错合并（legado：以第一个列表的条目数为准，依次取各列表同下标条目 a1, b1, a2, b2…）
+    private func interleave(_ lists: [[String]]) -> [String] {
+        guard let first = lists.first else { return [] }
         var output: [String] = []
-        for index in 0..<count {
-            let merged = lists.map { list in
-                list.indices.contains(index) ? list[index] : ""
-            }.joined()
-            output.append(merged)
+        for index in first.indices {
+            for list in lists where index < list.count {
+                output.append(list[index])
+            }
         }
         return output
     }
