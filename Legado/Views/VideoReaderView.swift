@@ -34,50 +34,91 @@ struct VideoReaderView: View {
     /// 视频嗅探器（sourceRegex / webJs 链路）
     @State private var sniffer = WebViewSniffer()
 
+    /// 手动全屏（全屏按钮）；横屏时自动全屏
+    @State private var manualFullscreen = false
+    /// 全屏时顶部「退出全屏 / 选集」浮层（几秒后自动变淡，点画面恢复）
+    @State private var fullscreenChromeVisible = true
+    @State private var chromeHideTask: Task<Void, Never>?
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    /// 横屏（iPhone 横屏 verticalSizeClass == .compact）或手动全屏 → 真全屏：
+    /// 隐藏导航栏 / 底栏 / 选集条 / 状态栏，画面铺满整屏（忽略安全区，aspect-fit）。
+    private var isFullscreen: Bool {
+        guard asset?.isPlayable == true, errorMessage == nil else { return false }
+        return manualFullscreen || verticalSizeClass == .compact
+    }
+
     var body: some View {
-        NavigationStack {
-            Group {
-                if isLoading {
-                    ProgressView("正在加载目录…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let errorMessage {
+        // 不再自带 NavigationStack：本视图由书架 / 详情页 push 进来，嵌套栈会出现双导航栏，
+        // 且全屏时隐藏不掉外层栈的返回栏。
+        Group {
+            if isLoading {
+                ProgressView("正在加载目录…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage {
+                VStack(spacing: 16) {
                     ContentUnavailableView {
-                        Label("加载失败", systemImage: "exclamation.triangle")
+                        Label("加载失败", systemImage: "exclamationmark.triangle")
                     } description: {
                         Text(errorMessage)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let asset {
-                    if asset.isPlayable {
-                        videoStage(asset: asset)
-                    } else {
-                        ContentUnavailableView {
-                            Label("无可用播放地址", systemImage: "link.badge.plus")
-                        } description: {
-                            Text("正文规则未解析出可播放的地址（直链 / m3u8 / 嗅探结果）。原始返回：\n\(asset.raw.prefix(200))")
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if !chapters.isEmpty {
+                        Button("重试") { Task { await loadContent(index: currentIndex) } }
+                            .buttonStyle(.borderedProminent)
+                            .padding(.bottom, 32)
                     }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let asset {
+                if asset.isPlayable {
+                    videoStage(asset: asset)
                 } else {
-                    ProgressView("正在解析播放地址…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .navigationTitle(chapters[safe: currentIndex]?.title ?? book.displayTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showChapterList = true } label: {
-                        Image(systemName: "list.bullet")
+                    ContentUnavailableView {
+                        Label("无可用播放地址", systemImage: "link.badge.plus")
+                    } description: {
+                        Text("正文规则未解析出可播放的地址（直链 / m3u8 / 嗅探结果）。原始返回：\n\(asset.raw.prefix(200))")
                     }
-                    .disabled(chapters.isEmpty)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+            } else {
+                ProgressView(isLoadingContent ? "正在解析播放地址（必要时会在内置浏览器中嗅探，最长约 20 秒）…" : "正在解析播放地址…")
+                    .multilineTextAlignment(.center)
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .sheet(isPresented: $showChapterList) { chapterListSheet }
-            .onDisappear { player?.pause() }
+        }
+        .navigationTitle(chapters[safe: currentIndex]?.title ?? book.displayTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button { showChapterList = true } label: {
+                    Image(systemName: "list.bullet")
+                }
+                .disabled(chapters.isEmpty)
+            }
+        }
+        // 像媒体播放器一样：视频页始终不显示底部标签栏；全屏再隐藏导航栏与状态栏
+        .toolbar(.hidden, for: .tabBar)
+        .toolbar(isFullscreen ? .hidden : .visible, for: .navigationBar)
+        .navigationBarBackButtonHidden(isFullscreen)
+        .statusBarHidden(isFullscreen)
+        .persistentSystemOverlays(isFullscreen ? .hidden : .automatic)
+        .animation(.easeInOut(duration: 0.2), value: isFullscreen)
+        .sheet(isPresented: $showChapterList) { chapterListSheet }
+        .onChange(of: isFullscreen) { _, full in
+            if full { showFullscreenChrome() }
         }
         .onAppear {
             if chapters.isEmpty { Task { await loadToc() } }
+        }
+        .onDisappear {
+            player?.pause()
+            chromeHideTask?.cancel()
+            // 手动全屏把界面转成了横屏：离开时转回竖屏，避免书架停在横屏
+            if manualFullscreen {
+                manualFullscreen = false
+                Self.requestOrientation(.portrait)
+            }
         }
     }
 
@@ -85,28 +126,79 @@ struct VideoReaderView: View {
 
     @ViewBuilder
     private func videoStage(asset: VideoPlayAsset) -> some View {
-        VStack(spacing: 0) {
-            ZStack {
-                if asset.needsUnsupportedEngine {
-                    // DASH / FLV 等原生不支持的格式 → libVLC 软解
-                    if let url = effectiveURL(for: asset) {
-                        SoftPlayerView(url: url, headers: asset.headers)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.black)
-                    } else {
-                        ProgressView("正在准备软解播放…")
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                // 播放画面始终处于同一结构位置：切换全屏只改尺寸，不重建播放器（软解内核不会重新起播）
+                playerSurface(asset: asset)
+                    .frame(width: geo.size.width,
+                           height: isFullscreen ? geo.size.height : min(geo.size.width * 9 / 16, geo.size.height * 0.6))
+                    .background(Color.black)
+                    .clipped()
+                    .overlay(alignment: .top) {
+                        // 不完全隐藏：点按手势可能被系统播放控件吃掉，淡到 0.3 仍可点「退出全屏」
+                        if isFullscreen {
+                            fullscreenChrome
+                                .opacity(fullscreenChromeVisible ? 1 : 0.3)
+                                .transition(.opacity)
+                        }
                     }
-                } else {
-                    VideoPlayer(player: player)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black)
-                        // setAsset 已经起播；这里只兜底「尚未建立播放项」的情况，避免同一地址被加载两遍
-                        .onAppear { if player?.currentItem == nil { buildAndPlay(asset) } }
-                        .onChange(of: selectedQuality) { _, _ in buildAndPlay(asset) }
+                    .simultaneousGesture(TapGesture().onEnded {
+                        if isFullscreen { showFullscreenChrome() }
+                    })
+                if !isFullscreen {
+                    controlsPanel(asset: asset)
                 }
             }
+        }
+        .ignoresSafeArea(.container, edges: isFullscreen ? .all : [])
+        .background(Color.black.opacity(isFullscreen ? 1 : 0).ignoresSafeArea())
+    }
 
-            // 清晰度选择（多清晰度书源）
+    @ViewBuilder
+    private func playerSurface(asset: VideoPlayAsset) -> some View {
+        if asset.needsUnsupportedEngine {
+            // DASH / FLV 等原生不支持的格式 → libVLC 软解
+            if let url = effectiveURL(for: asset) {
+                SoftPlayerView(url: url, headers: asset.headers)
+            } else {
+                ProgressView("正在准备软解播放…")
+            }
+        } else {
+            NativePlayerView(player: player)
+                // setAsset 已经起播；这里只兜底「尚未建立播放项」的情况，避免同一地址被加载两遍
+                .onAppear { if player?.currentItem == nil { buildAndPlay(asset) } }
+                .onChange(of: selectedQuality) { _, _ in buildAndPlay(asset) }
+        }
+    }
+
+    /// 全屏浮层：退出全屏 + 当前集 + 上一集 / 下一集 + 选集
+    private var fullscreenChrome: some View {
+        HStack(spacing: 14) {
+            Button { exitFullscreen() } label: {
+                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                    .accessibilityLabel("退出全屏")
+            }
+            Text(chapters[safe: currentIndex]?.title ?? book.displayTitle)
+                .lineLimit(1)
+                .font(.subheadline)
+            Button { previous() } label: { Image(systemName: "backward.end.fill") }
+                .disabled(currentIndex <= 0)
+            Button { next() } label: { Image(systemName: "forward.end.fill") }
+                .disabled(currentIndex >= chapters.count - 1)
+            Button { showChapterList = true } label: { Image(systemName: "list.bullet") }
+                .disabled(chapters.count <= 1)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.black.opacity(0.55), in: Capsule())
+        .padding(.top, 12)
+    }
+
+    /// 竖屏下方控制区：清晰度、选集条（含全屏按钮）、剧集网格
+    @ViewBuilder
+    private func controlsPanel(asset: VideoPlayAsset) -> some View {
+        VStack(spacing: 0) {
             if !asset.qualities.isEmpty {
                 Picker("清晰度", selection: $selectedQuality) {
                     Text("默认").tag(nil as Int?)
@@ -119,22 +211,90 @@ struct VideoReaderView: View {
                 .padding(.vertical, 6)
             }
 
-            // 选集（上一集 / 下一集）
-            HStack(spacing: 24) {
+            HStack(spacing: 20) {
                 Button { previous() } label: {
                     Label("上一集", systemImage: "backward.fill")
                 }
                 .disabled(currentIndex <= 0)
                 Text("\(currentIndex + 1) / \(chapters.count)")
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
                 Button { next() } label: {
                     Label("下一集", systemImage: "forward.fill")
                 }
                 .disabled(currentIndex >= chapters.count - 1)
                 Spacer()
+                Button { enterFullscreen() } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .accessibilityLabel("全屏")
+                }
             }
             .padding()
+
+            if chapters.count > 1 {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)], spacing: 8) {
+                        ForEach(chapters.indices, id: \.self) { idx in
+                            Button {
+                                guard idx != currentIndex else { return }
+                                currentIndex = idx
+                                Task { await loadContent(index: idx) }
+                            } label: {
+                                Text(chapters[idx].title)
+                                    .font(.footnote)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 4)
+                                    .background(idx == currentIndex ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12),
+                                                in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(idx == currentIndex ? Color.accentColor : Color.primary)
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom)
+                }
+            } else {
+                Spacer(minLength: 0)
+            }
         }
+    }
+
+    // MARK: - 全屏
+
+    private func enterFullscreen() {
+        manualFullscreen = true
+        showFullscreenChrome()
+        Self.requestOrientation(.landscapeRight)
+    }
+
+    private func exitFullscreen() {
+        manualFullscreen = false
+        Self.requestOrientation(.portrait)
+    }
+
+    private func showFullscreenChrome() {
+        fullscreenChromeVisible = true
+        chromeHideTask?.cancel()
+        chromeHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation { fullscreenChromeVisible = false }
+        }
+    }
+
+    /// 主动旋转界面（iOS 16+ requestGeometryUpdate）。Info.plist 已声明 iPhone 支持横屏。
+    static func requestOrientation(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
+            print("[video] 旋转请求失败：\(error.localizedDescription)")
+        }
+        scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
     }
 
     /// 当前应播放的地址：多清晰度优先选中项，否则主地址
@@ -251,8 +411,19 @@ struct VideoReaderView: View {
             engine.setBook(book)
             // 规则里的相对路径应以当前章节页为基准，而非书源首页。
             engine.setBaseUrl(u.absoluteString)
+            // 书源 JS 常用 title / nextChapterUrl（如 cache.put(book.name+title, …) 区分集数）
+            engine.setChapter(title: chapter.title, nextUrl: chapters[safe: index + 1]?.url)
             let contentRule = source.ruleContent?.content ?? ""
-            let raw = (try? engine.getString(contentRule, content: html)) ?? ""
+            var raw = (try? engine.getString(contentRule, content: html)) ?? ""
+            // 「请刷新查看内容」类占位：legado 书源首次求值只种标记（cache.put），
+            // 用户点「刷新」后第二次求值才 startBrowser / 返回地址。这里自动替用户刷新一次。
+            if VideoIntentStore.shared.peek(page: u.absoluteString) == nil,
+               ChallengeDetector.isRefreshPlaceholder(raw),
+               !VideoPlayAsset.parse(Self.parseURLOption(raw).url, base: u).isDirectMedia {
+                print("[video] 正文规则返回占位「\(raw.prefix(40))」，自动刷新求值一次")
+                let again = (try? engine.getString(contentRule, content: html)) ?? ""
+                if !again.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { raw = again }
+            }
 
             // v38：影视书源的播放地址常由 `java.startBrowser(url,title)` 的副作用传出，
             // 正文返回值只是 `<p>【刷新正文】播放</p>` 之类的提示 HTML。优先消费该意图，
@@ -402,13 +573,13 @@ struct VideoReaderView: View {
                                headers: headers,
                                sourceRegexPattern: regex,
                                webJs: js,
-                               timeout: 15) { cont.resume(returning: $0) }
+                               timeout: 20) { cont.resume(returning: $0) }
             }
         }
         guard let first = candidates.first else {
             await MainActor.run {
                 asset = nil
-                errorMessage = "嗅探未找到可用的媒体直链（页面可能需登录、有反爬，或视频由加密 JS 加载）。\n书源：\(source.bookSourceName)（\(source.typeName)）\n章节页：\(chapterURL.absoluteString)\n正文规则返回：\(fallback.raw.prefix(160))"
+                errorMessage = "嗅探未找到可用的媒体直链（已在内置浏览器中执行页面脚本并自动刷新一次，约 20 秒内未截获 m3u8 / mp4 请求；页面可能需登录、有反爬，或视频由加密 JS 加载）。\n书源：\(source.bookSourceName)（\(source.typeName)）\n章节页：\(chapterURL.absoluteString)\n正文规则返回：\(fallback.raw.prefix(160))"
                 isLoadingContent = false
             }
             return
@@ -497,7 +668,11 @@ struct VideoReaderView: View {
     /// `id.content@script.-3@all` 这类 iOS 未完整支持的抽取器 → raw 为空或 JS 抛错。
     /// 与其空等 15 秒嗅探，不如先按站点实际写法捞一次。只在正文解析失败后调用，
     /// 不影响正常书源的规则语义。
-    static func firstMediaURL(in html: String, base: URL) -> String? {
+    static func firstMediaURL(in rawHTML: String, base: URL) -> String? {
+        // MacCMS（国内影视站最常见模板）：`var player_aaaa={…"url":"https:\/\/….m3u8","encrypt":0…}`
+        if let maccms = macCMSPlayURL(in: rawHTML, base: base) { return maccms }
+        // 脚本里的 JSON 常把 `/` 转义成 `\/`，不先还原的话下面的直链正则一个都匹配不到
+        let html = rawHTML.replacingOccurrences(of: "\\/", with: "/")
         let patterns: [String] = [
             #"https?://[^\s"'<>]+\.m3u8[^\s"'<>]*"#,
             #"setVideoUrl(?:Low|High)?\s*\(\s*['"]([^'"]+)['"]"#,
@@ -517,6 +692,59 @@ struct VideoReaderView: View {
             if let abs = URL(string: hit, relativeTo: base)?.absoluteString { return abs }
         }
         return nil
+    }
+
+    /// 解析 MacCMS `player_aaaa` / `player_data` 播放配置，返回当前集的媒体直链。
+    /// encrypt：0 明文、1 escape、2 base64 后再 escape。url 不是直链（分享 ID / 需解析器）时返回 nil。
+    static func macCMSPlayURL(in html: String, base: URL) -> String? {
+        let pattern = #"(?:player_aaaa|player_data)\s*=\s*(\{[\s\S]*?\})\s*(?:;|</script>|\n)"#
+        guard let rx = try? NSRegularExpression(pattern: pattern),
+              let m = rx.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              let r = Range(m.range(at: 1), in: html) else { return nil }
+        let jsonText = String(html[r])
+        guard let data = jsonText.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed, .json5Allowed])) as? [String: Any],
+              var url = obj["url"] as? String, !url.isEmpty else { return nil }
+        let encrypt = (obj["encrypt"] as? NSNumber)?.intValue ?? Int(String(describing: obj["encrypt"] ?? "0")) ?? 0
+        if encrypt == 2, let d = Data(base64Encoded: url), let decoded = String(data: d, encoding: .utf8) {
+            url = decoded
+        }
+        if encrypt == 1 || encrypt == 2 {
+            url = jsUnescape(url)
+        }
+        url = url.replacingOccurrences(of: "\\/", with: "/").trimmingCharacters(in: .whitespacesAndNewlines)
+        if url.hasPrefix("//") { url = "https:" + url }
+        guard let u = URLSanitizer.sanitize(url) ?? URL(string: url, relativeTo: base)?.absoluteURL else { return nil }
+        let path = u.path.lowercased()
+        let media = [".m3u8", ".mp4", ".flv", ".mpd", ".m4v", ".webm", ".mov", ".mkv"]
+        guard u.scheme?.hasPrefix("http") == true,
+              media.contains(where: { path.hasSuffix($0) }) || path.contains(".m3u8") else { return nil }
+        return u.absoluteString
+    }
+
+    /// JS `unescape`：%XX 与 %uXXXX
+    static func jsUnescape(_ s: String) -> String {
+        var out = ""
+        var bytes: [UInt8] = []
+        func flush() {
+            if !bytes.isEmpty { out += String(decoding: bytes, as: UTF8.self); bytes.removeAll() }
+        }
+        let chars = Array(s)
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "%", i + 5 < chars.count, chars[i + 1] == "u" || chars[i + 1] == "U",
+               let code = UInt32(String(chars[(i + 2)...(i + 5)]), radix: 16), let scalar = Unicode.Scalar(code) {
+                flush(); out.unicodeScalars.append(scalar); i += 6; continue
+            }
+            if chars[i] == "%", i + 2 < chars.count, let b = UInt8(String(chars[(i + 1)...(i + 2)]), radix: 16) {
+                // unescape 的 %XX 是 Latin-1 码位；UTF-8 多字节序列（escape 之外的 encodeURIComponent 产物）按字节拼回
+                if b < 0x80 { flush(); out.unicodeScalars.append(Unicode.Scalar(b)) } else { bytes.append(b) }
+                i += 3; continue
+            }
+            flush(); out.append(chars[i]); i += 1
+        }
+        flush()
+        return out
     }
 
     // MARK: - 选集面板
@@ -551,6 +779,28 @@ struct VideoReaderView: View {
                 }
             }
         }
+    }
+}
+
+/// 原生播放器视图：AVPlayerViewController（aspect-fit、系统播放控件、画中画）。
+/// 替换 SwiftUI `VideoPlayer`：后者无法设置 videoGravity，且全屏时控件布局不受控。
+struct NativePlayerView: UIViewControllerRepresentable {
+    let player: AVPlayer?
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let vc = AVPlayerViewController()
+        vc.player = player
+        vc.videoGravity = .resizeAspect
+        vc.showsPlaybackControls = true
+        vc.allowsPictureInPicturePlayback = true
+        vc.canStartPictureInPictureAutomaticallyFromInline = true
+        vc.entersFullScreenWhenPlaybackBegins = false
+        vc.view.backgroundColor = .black
+        return vc
+    }
+
+    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
+        if vc.player !== player { vc.player = player }
     }
 }
 

@@ -51,8 +51,10 @@ final class WebViewHtmlFetcher: NSObject, WKNavigationDelegate {
             script = webJs
         }
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 1024), configuration: config)
         wv.isHidden = true
+        self.pageURL = url
         let userAgent = headers.first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }?.value
         wv.customUserAgent = userAgent ?? NetworkService.iPhoneUA
         wv.navigationDelegate = self
@@ -66,7 +68,14 @@ final class WebViewHtmlFetcher: NSObject, WKNavigationDelegate {
         for (name, value) in headers where name.caseInsensitiveCompare("User-Agent") != .orderedSame {
             request.setValue(value, forHTTPHeaderField: name)
         }
-        wv.load(request)
+        // 共享 App Cookie（书源登录 / 先前通过的验证），并挂进窗口避免被系统节流
+        WebCookieBridge.attachOffscreen(wv)
+        let loadRequest = request
+        Task { @MainActor in
+            await WebCookieBridge.pushAppCookies(for: url)
+            guard !self.finished else { return }
+            wv.load(loadRequest)
+        }
 
         // 硬超时必须归还 continuation：先尝试取一次当前 DOM，再收口
         Task { @MainActor in
@@ -79,8 +88,33 @@ final class WebViewHtmlFetcher: NSObject, WKNavigationDelegate {
         // 等页面脚本渲染（与 SiteDomProbe 一致的 1.5s 余量）
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !self.finished else { return }
+            // JS 验证 / 「请刷新」占位页：验证脚本通常种完 Cookie 自己跳转；
+            // 再等 2.5s 仍是占位页就主动刷新一次（对应用户在 legado 里点「刷新」）
+            if !self.reloaded, await self.currentPageLooksLikeChallenge(webView) {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !self.finished else { return }
+                if await self.currentPageLooksLikeChallenge(webView) {
+                    self.reloaded = true
+                    webView.reload()
+                    return   // 等刷新后的 didFinish
+                }
+            }
             self.collect()
         }
+    }
+
+    private var reloaded = false
+    private var pageURL: URL?
+
+    @MainActor
+    private func currentPageLooksLikeChallenge(_ webView: WKWebView) async -> Bool {
+        let html = await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
+            webView.evaluateJavaScript("document.documentElement ? document.documentElement.outerHTML : ''") { result, _ in
+                cont.resume(returning: (result as? String) ?? "")
+            }
+        }
+        return ChallengeDetector.looksLikeChallenge(html)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -118,8 +152,10 @@ final class WebViewHtmlFetcher: NSObject, WKNavigationDelegate {
         finished = true
         continuation?.resume(returning: value)
         continuation = nil
+        if let pageURL { WebCookieBridge.adoptWebCookies(for: pageURL) }
         webView?.stopLoading()
         webView?.navigationDelegate = nil
+        webView?.removeFromSuperview()
         webView = nil
         Self.active.removeAll { $0 === self }
     }
