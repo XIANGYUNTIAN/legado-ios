@@ -7,6 +7,8 @@ import SwiftUI
 /// 无需退出阅读界面——对齐 LEGADO 的设置交互。
 struct ReaderSettingsPanel: View {
     @ObservedObject var settings: ReaderSettings
+    /// 面板高度上限：阅读器内 300（正文在上方实时联动）；「我的」页 sheet 里放宽（上方是示例预览）
+    var maxPanelHeight: CGFloat = 300
     var onClose: () -> Void
 
     var body: some View {
@@ -50,7 +52,7 @@ struct ReaderSettingsPanel: View {
         .frame(maxWidth: .infinity)
         // 高度上限：面板经 safeAreaInset 底部承载，正文在其上方可见并可实时联动。
         // 若不做上限，内部 ScrollView（贪婪）会撑到近全屏，把正文挤成窄条、遮挡效果。
-        .frame(maxHeight: 300, alignment: .top)
+        .frame(maxHeight: maxPanelHeight, alignment: .top)
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
@@ -201,5 +203,47 @@ struct ReaderSettingsPanel: View {
         Text(text)
             .font(.subheadline.weight(.medium))
             .foregroundStyle(.secondary)
+    }
+}
+
+// MARK: - 「我的」页入口：示例正文预览 + 设置面板
+
+/// 不在阅读器里调阅读设置时用：上方是按当前设置渲染的示例正文（实时预览），下方是同一块设置面板。
+/// 以 `.large` 呈现，修复旧版 320pt 固定高度装不下整块面板的问题。
+struct ReaderSettingsPreviewSheet: View {
+    @ObservedObject var settings: ReaderSettings
+    var onClose: () -> Void
+
+    private static let sample = """
+    第一章　示例章节
+
+    　　这是一段示例正文，用来预览当前的字体、字号、字距、行距与阅读背景。调整下方设置时，这里会实时变化。
+
+    　　山不在高，有仙则名。水不在深，有龙则灵。斯是陋室，惟吾德馨。苔痕上阶绿，草色入帘青。谈笑有鸿儒，往来无白丁。
+    """
+
+    var body: some View {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                ScrollView {
+                    Text(Self.sample)
+                        .font(settings.textFont)
+                        .tracking(CGFloat(settings.letterSpacing))
+                        .lineSpacing(CGFloat(settings.lineSpacing))
+                        .foregroundStyle(settings.effectiveForeground)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(20)
+                        .id(settings.fontReadyTick)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(settings.effectiveBackground)
+
+                ReaderSettingsPanel(settings: settings,
+                                    maxPanelHeight: max(300, geo.size.height * 0.58),
+                                    onClose: onClose)
+            }
+        }
+        .ignoresSafeArea(edges: .bottom)
     }
 }

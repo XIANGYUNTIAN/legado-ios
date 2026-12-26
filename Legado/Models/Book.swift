@@ -103,6 +103,8 @@ struct Book: Identifiable, Codable, Equatable {
     var sourceSwitch: SourceSwitchRecord?
     /// 用户撤销过自动换源：该书不再自动切源（手动换源后清除）
     var autoSwitchOptOut: Bool = false
+    /// 当前书源目录的最后一章标题（书架「最新」显示；搜索/发现加入时取列表的最新章，阅读时按目录刷新）
+    var latestChapterTitle: String?
 
     var displayTitle: String { title.isEmpty ? "未命名" : title }
 
@@ -118,6 +120,7 @@ struct Book: Identifiable, Codable, Equatable {
     case coverRemoteURL
     case lastChapterIndex, lastReadAt
     case lastChapterTitle, totalChapterCount, originalSourceId, sourceSwitch, autoSwitchOptOut
+    case latestChapterTitle
 }
 
     /// 显式成员初始化器（自定义 init(from:) 后合成成员初始化器被抑制，需手动补回）
@@ -184,5 +187,6 @@ struct Book: Identifiable, Codable, Equatable {
         originalSourceId = try? c.decodeIfPresent(String.self, forKey: .originalSourceId)
         sourceSwitch = (try? c.decodeIfPresent(SourceSwitchRecord.self, forKey: .sourceSwitch)) ?? nil
         autoSwitchOptOut = (try? c.decodeIfPresent(Bool.self, forKey: .autoSwitchOptOut)) ?? false
+        latestChapterTitle = try? c.decodeIfPresent(String.self, forKey: .latestChapterTitle)
     }
 }

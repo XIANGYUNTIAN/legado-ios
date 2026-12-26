@@ -12,42 +12,33 @@ struct MyView: View {
     @EnvironmentObject private var readerSettings: ReaderSettings
     @ObservedObject private var replaceStore = ReplaceRuleStore.shared
 
-    @State private var showImport = false
-    @State private var showScan = false
     @State private var showCheck = false
     @State private var showReaderSettings = false
     @State private var showNoSourceAlert = false
 
     private let columns = [
         GridItem(.flexible(), spacing: LGDesign.Spacing.md),
-        GridItem(.flexible(), spacing: LGDesign.Spacing.md),
         GridItem(.flexible(), spacing: LGDesign.Spacing.md)
     ]
 
+    // 去重原则（六阅）：每个功能在「我的」里只出现一次。
+    // - 导入书源 / 扫码导入：在「书源管理」右上 + / 扫码，这里不再单列
+    // - 订阅源：底部「订阅」标签页本身就是订阅源管理
+    // - 书架布局 / 列数：书架右上 ⋯
+    // - 替换净化总开关：替换净化页顶部
+    // 原「设置」页（SettingsView）全部条目与上述重复，已移除。
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: LGDesign.Spacing.lg) {
                 headerCard
 
-                sectionTitle("书源")
+                sectionTitle("常用")
                 LazyVGrid(columns: columns, spacing: LGDesign.Spacing.md) {
                     NavigationLink {
                         SourceListView()
                     } label: {
                         LGTile(title: "书源管理", systemImage: "server.rack",
-                               tint: .blue, subtitle: "\(sourceStore.sources.count) 个")
-                    }
-                    .buttonStyle(.plain)
-
-                    Button { showImport = true } label: {
-                        LGTile(title: "导入书源", systemImage: "square.and.arrow.down",
-                               tint: .green, subtitle: "粘贴 / 链接")
-                    }
-                    .buttonStyle(.plain)
-
-                    Button { showScan = true } label: {
-                        LGTile(title: "扫码导入", systemImage: "qrcode.viewfinder",
-                               tint: .teal, subtitle: "二维码")
+                               tint: .blue, subtitle: "\(sourceStore.sources.count) 个 · 导入 / 扫码")
                     }
                     .buttonStyle(.plain)
 
@@ -64,17 +55,6 @@ struct MyView: View {
                     .buttonStyle(.plain)
 
                     NavigationLink {
-                        SubscriptionSourceListView()
-                    } label: {
-                        LGTile(title: "订阅源", systemImage: "dot.radiowaves.left.and.right",
-                               tint: .pink, subtitle: "\(subscriptionStore.sources.count) 个")
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                sectionTitle("阅读")
-                LazyVGrid(columns: columns, spacing: LGDesign.Spacing.md) {
-                    NavigationLink {
                         ReplaceRuleListView()
                     } label: {
                         LGTile(title: "替换净化", systemImage: "wand.and.stars",
@@ -85,20 +65,12 @@ struct MyView: View {
 
                     Button { showReaderSettings = true } label: {
                         LGTile(title: "阅读设置", systemImage: "textformat.size",
-                               tint: .indigo, subtitle: "字体 / 背景")
+                               tint: .indigo, subtitle: "字体 / 背景 / 翻页")
                     }
                     .buttonStyle(.plain)
                 }
 
-                // 统一「设置」与「关于」入口
                 VStack(spacing: 0) {
-                    NavigationLink {
-                        SettingsView()
-                    } label: {
-                        menuRow(title: "设置", systemImage: "gearshape.fill", tint: .gray)
-                    }
-                    .buttonStyle(.plain)
-                    Divider().padding(.leading, 52)
                     NavigationLink {
                         AboutView()
                     } label: {
@@ -112,12 +84,6 @@ struct MyView: View {
         }
         .background(LGDesign.pageBackground)
         .navigationTitle("我的")
-        .sheet(isPresented: $showImport) {
-            ImportSourceView()
-        }
-        .sheet(isPresented: $showScan) {
-            QRSourceScanSheet()
-        }
         .sheet(isPresented: $showCheck) {
             SourceCheckView(
                 sources: sourceStore.sources,
@@ -129,16 +95,16 @@ struct MyView: View {
             )
         }
         .sheet(isPresented: $showReaderSettings) {
-            ReaderSettingsPanel(settings: readerSettings) {
+            ReaderSettingsPreviewSheet(settings: readerSettings) {
                 showReaderSettings = false
             }
-            .presentationDetents([.height(320)])
+            .presentationDetents([.large])
             .presentationDragIndicator(.hidden)
         }
         .alert("还没有书源", isPresented: $showNoSourceAlert) {
             Button("好", role: .cancel) { }
         } message: {
-            Text("请先导入书源，再进行校验。")
+            Text("请先在「书源管理」右上 + 导入书源，再进行校验。")
         }
     }
 
@@ -224,85 +190,6 @@ enum AppInfo {
     }
 }
 
-// MARK: - 设置（统一入口）
-
-struct SettingsView: View {
-    @EnvironmentObject private var shelfSettings: BookshelfSettings
-    @EnvironmentObject private var readerSettings: ReaderSettings
-    @ObservedObject private var replaceStore = ReplaceRuleStore.shared
-    @State private var showReaderSettings = false
-
-    var body: some View {
-        Form {
-            Section("书架") {
-                Picker("布局", selection: Binding(
-                    get: { shelfSettings.layout },
-                    set: { shelfSettings.layout = $0; shelfSettings.save() }
-                )) {
-                    ForEach(BookshelfSettings.Layout.allCases, id: \.self) { layout in
-                        Text(layout.rawValue).tag(layout)
-                    }
-                }
-                if shelfSettings.layout == .grid {
-                    Picker("网格列数", selection: Binding(
-                        get: { shelfSettings.gridColumns },
-                        set: { shelfSettings.gridColumns = $0; shelfSettings.save() }
-                    )) {
-                        ForEach(BookshelfSettings.gridColumnOptions, id: \.self) { n in
-                            Text("\(n) 列").tag(n)
-                        }
-                    }
-                }
-            }
-
-            Section("阅读") {
-                Button {
-                    showReaderSettings = true
-                } label: {
-                    Label("阅读设置（字体 / 背景 / 翻页）", systemImage: "textformat.size")
-                }
-                Toggle(isOn: $replaceStore.isGloballyEnabled) {
-                    Label("启用替换净化", systemImage: "wand.and.stars")
-                }
-                NavigationLink {
-                    ReplaceRuleListView()
-                } label: {
-                    Label("管理替换规则", systemImage: "list.bullet.rectangle")
-                }
-            }
-
-            Section("源管理") {
-                NavigationLink {
-                    SourceListView()
-                } label: {
-                    Label("书源管理", systemImage: "server.rack")
-                }
-                NavigationLink {
-                    SubscriptionSourceListView()
-                } label: {
-                    Label("订阅源管理", systemImage: "dot.radiowaves.left.and.right")
-                }
-            }
-
-            Section {
-                NavigationLink {
-                    AboutView()
-                } label: {
-                    Label("关于", systemImage: "info.circle")
-                }
-            }
-        }
-        .navigationTitle("设置")
-        .sheet(isPresented: $showReaderSettings) {
-            ReaderSettingsPanel(settings: readerSettings) {
-                showReaderSettings = false
-            }
-            .presentationDetents([.height(320)])
-            .presentationDragIndicator(.hidden)
-        }
-    }
-}
-
 // MARK: - 关于
 
 struct AboutView: View {
@@ -316,7 +203,7 @@ struct AboutView: View {
     }
 
     private let features: [Feature] = [
-        Feature(icon: "books.vertical", text: "书架：列表 / 网格、本地导入、URL 添加、批量导出 TXT"),
+        Feature(icon: "books.vertical", text: "书架：列表 / 网格、阅读进度、书籍详情、本地导入、URL 添加、批量导出 TXT"),
         Feature(icon: "book", text: "阅读器：分页 / 滚动、多种背景、字体字号、日夜间"),
         Feature(icon: "doc.text", text: "本地书籍：TXT / EPUB（另支持 PDF / DOCX / MOBI / AZW3 导入）"),
         Feature(icon: "magnifyingglass", text: "多书源搜索与发现，兼容 legado 书源（JSON / 正则 / JS / CSS / XPath）"),
@@ -324,7 +211,9 @@ struct AboutView: View {
         Feature(icon: "photo.on.rectangle", text: "漫画 / 图片书源"),
         Feature(icon: "play.rectangle", text: "视频 / VOD 播放与嗅探"),
         Feature(icon: "wand.and.stars", text: "替换净化规则"),
-        Feature(icon: "speaker.wave.2", text: "听书（系统朗读，支持后台）"),
+        Feature(icon: "speaker.wave.2", text: "听书（系统朗读、跟读翻页、后台听书与迷你听书条）"),
+        Feature(icon: "arrow.triangle.2.circlepath", text: "换源与失效书源自动切源，可撤销"),
+        Feature(icon: "book.pages", text: "本地 CBZ/ZIP 漫画包导入"),
         Feature(icon: "checkmark.shield", text: "书源校验：失效 / 重复检测，二维码导入")
     ]
 
@@ -363,7 +252,7 @@ struct AboutView: View {
             }
 
             Section("计划中") {
-                Text("WebDAV 备份与同步、正文段落高亮朗读、阅读统计、书源编辑与调试")
+                Text("WebDAV 备份与同步、阅读器菜单重排（点中央呼出、进度滑杆）、点段落从此朗读、书签与全文搜索、阅读统计、书源编辑与调试")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

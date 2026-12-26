@@ -100,6 +100,9 @@ struct BookSearchView: View {
     @State private var searchTask: Task<Void, Never>?
     /// 视频结果直达播放（剧集 / 网页兜底二选一）
     @State private var playback: SearchPlaybackRoute?
+    /// 点结果行 → 书籍详情（简介 / 换源 / 加入书架 / 开始阅读）
+    @State private var detailCandidate: Book?
+    @State private var detailIntro: String?
     /// 正在做直链解析的目标，用来显示进度并防止重复点击
     @State private var resolvingTarget: URL?
     /// 影视站点通用站内搜索（不依赖书源规则），与规则搜索并行
@@ -292,6 +295,14 @@ struct BookSearchView: View {
                             as? [String: Bool] { siteVerdicts = d }
             }
             .onDisappear { searchTask?.cancel() }
+            .navigationDestination(isPresented: Binding(
+                get: { detailCandidate != nil },
+                set: { if !$0 { detailCandidate = nil } }
+            )) {
+                if let candidate = detailCandidate {
+                    BookDetailView(book: candidate, intro: detailIntro)
+                }
+            }
             .sheet(item: $playback) { route in
                 Group {
                     switch route {
@@ -546,6 +557,8 @@ struct BookSearchView: View {
                             }
                         }
                         .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                        .onTapGesture { openDetail(book) }
                     }
 
                     if hasSiteSection && displayedResults.isEmpty {
@@ -945,6 +958,15 @@ struct BookSearchView: View {
         progressSink.text = nil
     }
 
+    /// 结果行点按 → 书籍详情。站内网页入口（无书源规则可读）不进详情。
+    private func openDetail(_ book: ExploredBook) {
+        guard !book.intro.hasPrefix("站内搜索"), !book.sourceId.isEmpty, !book.bookUrl.isEmpty else { return }
+        var candidate = Book.candidate(from: book)
+        candidate.title = cleanTitle(book.name).isEmpty ? candidate.title : cleanTitle(book.name)
+        detailIntro = book.intro
+        detailCandidate = candidate
+    }
+
     private func addToShelf(_ book: ExploredBook) {
         guard !book.sourceId.isEmpty else {
             addedMessage = "该书目缺少来源书源，无法加入书架"
@@ -970,9 +992,13 @@ struct BookSearchView: View {
             fileSize: nil,
             sourceId: book.sourceId,
             bookUrl: book.bookUrl,
-            originName: book.sourceName
+            originName: book.sourceName,
+            coverRemoteURL: book.coverUrl.isEmpty ? nil : book.coverUrl
         )
-        bookStore.addBook(newBook)
+        var stored = newBook
+        stored.originalSourceId = book.sourceId
+        if !book.lastChapter.isEmpty { stored.latestChapterTitle = book.lastChapter }
+        bookStore.addBook(stored)
         addedMessage = "已加入书架：《\(book.name)》"
     }
 

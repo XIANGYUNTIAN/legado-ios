@@ -1,90 +1,137 @@
 import SwiftUI
 
-/// 书籍详情：展示书籍元信息，并提供入口跳转到阅读器。
+/// 书籍详情：书架长按「书籍详情」、搜索结果行、发现书单行的共同落点。
+///
+/// - 书架上的书：显示进度 / 最新章节 / 当前书源，可换源、切回原书源、导出 TXT。
+/// - 搜索 / 发现来的候选书（尚未入架）：显示简介与最新章节，底部「加入书架」；
+///   未入架也可直接「开始阅读」或先换源（换源结果只作用于本页草稿，加入书架时一并保存）。
+/// - 底部固定：未入架时「加入书架 + 开始阅读」，已入架时「开始阅读」。
 struct BookDetailView: View {
-    let book: Book
     @EnvironmentObject private var bookStore: BookStore
     @EnvironmentObject private var sourceStore: BookSourceStore
+
+    /// 本页草稿（未入架的候选书在此换源；已入架时以书架上的最新值为准）
+    @State private var draft: Book
+    /// 来自搜索 / 发现列表的简介（书架书没有存简介）
+    private let intro: String?
+
     @State private var showReader = false
     @State private var exportURL: URL? = nil
     @State private var showExport = false
-    @State private var exportMessage: String? = nil
-    @State private var showExportMsg = false
+    @State private var message: String? = nil
     @State private var showSourceSwitch = false
+    @State private var showRemoveConfirm = false
+    @Environment(\.dismiss) private var dismiss
 
-    /// 书架上的最新状态（换源后 sourceId / 书源名会变）
-    private var current: Book { bookStore.book(id: book.id) ?? book }
+    init(book: Book, intro: String? = nil) {
+        _draft = State(initialValue: book)
+        let trimmed = intro?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.intro = trimmed.isEmpty ? nil : trimmed
+    }
 
-    /// 可导出：有本地文件（且非 .doc）
+    /// 书架上对应的书：先按 id，再按「同书源 + 同 bookUrl」（搜索结果已在架时也能认出来）
+    private var shelfBook: Book? {
+        if let b = bookStore.book(id: draft.id) { return b }
+        guard let sid = draft.sourceId, !sid.isEmpty,
+              let url = draft.bookUrl, !url.isEmpty else { return nil }
+        return bookStore.books.first { $0.sourceId == sid && $0.bookUrl == url }
+    }
+
+    private var isOnShelf: Bool { shelfBook != nil }
+
+    /// 当前展示 / 阅读用的书
+    private var current: Book { shelfBook ?? draft }
+
     private var canExport: Bool {
-        bookStore.fileURL(for: book) != nil && book.format.isTextExportable
+        bookStore.fileURL(for: current) != nil && current.format.isTextExportable
+    }
+
+    /// 可阅读条件：有本地文件（且非 .doc），或已关联书源与书籍 URL
+    private var canRead: Bool {
+        (bookStore.fileURL(for: current) != nil && current.format != .doc) || current.supportsRuleReading
     }
 
     var body: some View {
+        let book = current
         List {
             Section {
-                HStack {
-                    Spacer()
-                    BookCoverView(book: book, size: CGSize(width: 120, height: 168))
-                    Spacer()
+                HStack(alignment: .top, spacing: 16) {
+                    BookCoverView(book: book, size: CGSize(width: 96, height: 134))
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(book.displayTitle)
+                            .font(.title3.weight(.bold))
+                            .lineLimit(3)
+                        Text(book.author)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        if book.supportsRuleReading, let name = book.originName, !name.isEmpty {
+                            Label(name, systemImage: "server.rack")
+                                .font(.caption)
+                                .foregroundStyle(.tint)
+                                .lineLimit(1)
+                        } else {
+                            LGTag(text: book.format.rawValue.uppercased())
+                        }
+                        if isOnShelf {
+                            Text("已在书架")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
                 }
+                .padding(.vertical, 4)
             }
-            LabeledContent("书名", value: book.title)
-            LabeledContent("作者", value: book.author)
-            LabeledContent("格式", value: book.format.rawValue.uppercased())
-            if let size = book.fileSize {
-                LabeledContent("大小", value: ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-            }
-            if let p = book.fileRelativePath {
-                LabeledContent("本地文件", value: p)
-            }
-            if let u = book.remoteURL {
-                LabeledContent("来源链接", value: u)
-            }
-            if book.supportsRuleReading {
-                LabeledContent("阅读方式", value: "书源规则阅读")
-                if let name = current.originName {
-                    LabeledContent("当前书源", value: name)
+
+            Section("阅读") {
+                if let progress = ShelfProgressText.progress(book), isOnShelf {
+                    LabeledContent("进度", value: progress)
                 }
-                Button {
-                    showSourceSwitch = true
-                } label: {
-                    Label("换源", systemImage: "arrow.triangle.2.circlepath")
+                if let latest = book.latestChapterTitle, !latest.isEmpty {
+                    LabeledContent("最新章节", value: latest)
                 }
-                if let rec = current.sourceSwitch, rec.sourceId?.isEmpty == false {
+                if book.supportsRuleReading {
+                    LabeledContent("当前书源", value: book.originName ?? "未知")
                     Button {
-                        bookStore.revertSourceSwitch(current)
+                        showSourceSwitch = true
                     } label: {
-                        Label("切回原书源「\(rec.originName ?? "上一个书源")」", systemImage: "arrow.uturn.backward")
+                        Label("换源", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    if let rec = book.sourceSwitch, rec.sourceId?.isEmpty == false {
+                        Button {
+                            if let reverted = bookStore.revertSourceSwitch(book) {
+                                draft = reverted
+                            }
+                        } label: {
+                            Label("切回原书源「\(rec.originName ?? "上一个书源")」", systemImage: "arrow.uturn.backward")
+                        }
                     }
                 }
             }
-        }
-        .sheet(isPresented: $showSourceSwitch) {
-            SourceSwitchView(book: current) { prepared in
-                bookStore.applySourceSwitch(prepared)
+
+            if let intro {
+                Section("简介") {
+                    Text(intro)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
             }
-        }
-        .navigationTitle(book.title)
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 10) {
-                if canRead {
-                    Button {
-                        showReader = true
-                    } label: {
-                        Label("开始阅读", systemImage: "book.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else {
-                    if book.format == .doc {
-                        Text("该书籍格式（.doc）暂不支持，请另存为 .docx 或 .txt 后导入")
+
+            Section("信息") {
+                LabeledContent("格式", value: book.format.rawValue.uppercased())
+                if let size = book.fileSize {
+                    LabeledContent("大小", value: ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                }
+                if let p = book.fileRelativePath {
+                    LabeledContent("本地文件", value: p)
+                }
+                if let u = book.remoteURL {
+                    LabeledContent("来源链接") {
+                        Text(u)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("该书籍暂不支持阅读")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .lineLimit(3)
                     }
                 }
                 if canExport {
@@ -92,12 +139,28 @@ struct BookDetailView: View {
                         exportBook()
                     } label: {
                         Label("导出 TXT", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
                 }
             }
-            .padding()
+
+            if isOnShelf {
+                Section {
+                    Button(role: .destructive) {
+                        showRemoveConfirm = true
+                    } label: {
+                        Label("移出书架", systemImage: "trash")
+                    }
+                }
+            }
+        }
+        .navigationTitle(book.displayTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) { bottomBar }
+        .sheet(isPresented: $showSourceSwitch) {
+            SourceSwitchView(book: current) { prepared in
+                // 在架：落盘并刷新；未入架：只更新本页草稿（applySourceSwitch 对不在架的书只返回新 Book）
+                draft = bookStore.applySourceSwitch(prepared)
+            }
         }
         .navigationDestination(isPresented: $showReader) {
             BookReaderView(book: current)
@@ -107,22 +170,82 @@ struct BookDetailView: View {
                 ShareSheet(items: [url])
             }
         }
-        .alert("提示", isPresented: $showExportMsg) {
-            Button("好") { showExportMsg = false }
+        .confirmationDialog("移出书架", isPresented: $showRemoveConfirm) {
+            Button("移出《\(book.displayTitle)》", role: .destructive) {
+                bookStore.delete(ids: [book.id])
+                dismiss()
+            }
+            Button("取消", role: .cancel) { }
         } message: {
-            Text(exportMessage ?? "")
+            Text("将从书架删除这本书（本地书会一并删除文件），且不可恢复。")
+        }
+        .alert("提示", isPresented: Binding(
+            get: { message != nil },
+            set: { if !$0 { message = nil } }
+        )) {
+            Button("好") { message = nil }
+        } message: {
+            Text(message ?? "")
         }
     }
 
-    /// 可阅读条件：有本地文件（且非 .doc，二进制格式暂不支持），或已关联书源与书籍 URL
-    private var canRead: Bool {
-        (bookStore.fileURL(for: book) != nil && book.format != .doc) || book.supportsRuleReading
+    // MARK: - 底部固定操作条
+
+    private var bottomBar: some View {
+        VStack(spacing: 6) {
+            if !canRead {
+                Text(current.format == .doc
+                     ? "该书籍格式（.doc）暂不支持，请另存为 .docx 或 .txt 后导入"
+                     : "该书籍暂不支持阅读")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 12) {
+                if !isOnShelf {
+                    Button {
+                        addToShelf()
+                    } label: {
+                        Label("加入书架", systemImage: "plus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(!current.supportsRuleReading)
+                }
+                Button {
+                    showReader = true
+                } label: {
+                    Label(isOnShelf && current.lastChapterIndex > 0 ? "继续阅读" : "开始阅读",
+                          systemImage: "book.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(!canRead)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 10)
+        .background(.regularMaterial)
+    }
+
+    private func addToShelf() {
+        guard current.supportsRuleReading else {
+            message = "该书目缺少书源或链接，无法加入书架"
+            return
+        }
+        guard !isOnShelf else { return }
+        var book = draft
+        book.addedAt = Date()
+        if book.originalSourceId == nil { book.originalSourceId = book.sourceId }
+        bookStore.addBook(book)
+        draft = book
     }
 
     private func exportBook() {
+        let book = current
         guard let url = bookStore.fileURL(for: book) else {
-            exportMessage = "该书没有本地文件，无法导出"
-            showExportMsg = true
+            message = "该书没有本地文件，无法导出"
             return
         }
         Task {
@@ -134,11 +257,55 @@ struct BookDetailView: View {
                     showExport = true
                 }
             } catch {
-                await MainActor.run {
-                    exportMessage = "导出失败：\(error.localizedDescription)"
-                    showExportMsg = true
-                }
+                await MainActor.run { message = "导出失败：\(error.localizedDescription)" }
             }
         }
+    }
+}
+
+// MARK: - 候选书（搜索 / 发现结果 → 未入架的 Book）
+
+extension Book {
+    /// 由搜索 / 发现列表的一条结果构造候选书（不入架）。sourceId 为空时用 fallback（发现页的当前书源）。
+    static func candidate(from item: ExploredBook,
+                          fallbackSourceId: String? = nil,
+                          fallbackSourceName: String? = nil) -> Book {
+        let sid = item.sourceId.isEmpty ? (fallbackSourceId ?? "") : item.sourceId
+        let sname = item.sourceName.isEmpty ? fallbackSourceName : item.sourceName
+        var book = Book(
+            title: item.name.isEmpty ? "未命名" : item.name,
+            author: item.author.isEmpty ? "未知" : item.author,
+            format: .txt,
+            remoteURL: item.bookUrl.isEmpty ? nil : item.bookUrl,
+            sourceId: sid.isEmpty ? nil : sid,
+            bookUrl: item.bookUrl.isEmpty ? nil : item.bookUrl,
+            originName: sname,
+            coverRemoteURL: item.coverUrl.isEmpty ? nil : item.coverUrl
+        )
+        book.originalSourceId = book.sourceId
+        let latest = item.lastChapter.trimmingCharacters(in: .whitespacesAndNewlines)
+        book.latestChapterTitle = latest.isEmpty ? nil : latest
+        return book
+    }
+}
+
+// MARK: - 书架进度文案
+
+enum ShelfProgressText {
+    /// 「读到 第 X/Y 章 · 章名」；从未打开过返回 nil
+    static func progress(_ book: Book) -> String? {
+        guard book.lastReadAt != nil || book.lastChapterIndex > 0 else { return nil }
+        let n = book.lastChapterIndex + 1
+        var text: String
+        if let total = book.totalChapterCount, total > 0 {
+            let pct = Int((Double(min(n, total)) / Double(total) * 100).rounded())
+            text = "第 \(n)/\(total) 章（\(pct)%）"
+        } else {
+            text = "第 \(n) 章"
+        }
+        if let t = book.lastChapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            text += " · \(t)"
+        }
+        return text
     }
 }
