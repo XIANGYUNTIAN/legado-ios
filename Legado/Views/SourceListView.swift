@@ -1,8 +1,25 @@
 import SwiftUI
+import UIKit
 import Foundation
+
+/// 书源管理排序方式（「手动」= 存储顺序，可拖动 / 置顶）
+enum SourceSortKey: String, CaseIterable {
+    case manual = "手动"
+    case name = "名称"
+    case lastUpdate = "更新时间"
+    case respond = "响应时间"
+}
+
+/// 分组筛选的特殊值
+private let ungroupedFilter = "__ungrouped__"
 
 struct SourceListView: View {
     @EnvironmentObject private var store: BookSourceStore
+    @State private var query = ""
+    @AppStorage("legado.sourceList.sort") private var sortRaw: String = SourceSortKey.manual.rawValue
+    @AppStorage("legado.sourceList.group") private var groupFilter: String = ""
+    @State private var respondMs: [String: Int] = [:]
+    @State private var batchConfirm: BatchAction?
     @State private var showImport = false
     @State private var showScan = false
     @State private var showExport = false
@@ -16,9 +33,92 @@ struct SourceListView: View {
     @State private var selection = Set<String>()   // 存 bookSourceUrl
     @State private var showDeleteConfirm = false
 
+    /// 批量启停确认（按当前分组筛选 / 勾选）
+    struct BatchAction: Identifiable {
+        let id = UUID()
+        let ids: Set<String>
+        let enable: Bool
+        let label: String
+    }
+
+    private var sortKey: SourceSortKey { SourceSortKey(rawValue: sortRaw) ?? .manual }
+
+    private var allGroups: [String] {
+        SourceGroupLogic.allGroups(store.sources.map { $0.bookSourceGroup })
+    }
+
+    /// 分组筛选是否有效（分组被删光后自动视为「全部」）
+    private var activeGroup: String {
+        if groupFilter == ungroupedFilter { return groupFilter }
+        return allGroups.contains(groupFilter) ? groupFilter : ""
+    }
+
+    private var groupLabel: String {
+        switch activeGroup {
+        case "": return "全部分组"
+        case ungroupedFilter: return "未分组"
+        default: return activeGroup
+        }
+    }
+
+    /// 搜索框 + 分组筛选 + 排序后的列表
+    private var displayed: [BookSource] {
+        var list = store.sources.filter { s in
+            switch activeGroup {
+            case "": break
+            case ungroupedFilter:
+                if !SourceGroupLogic.split(s.bookSourceGroup).isEmpty { return false }
+            default:
+                if !SourceGroupLogic.contains(s.bookSourceGroup, group: activeGroup) { return false }
+            }
+            return SourceGroupLogic.matches(query: query, fields: [
+                s.bookSourceName, s.bookSourceUrl, s.bookSourceGroup ?? "", s.bookSourceComment
+            ])
+        }
+        switch sortKey {
+        case .manual:
+            break
+        case .name:
+            list.sort {
+                let a = $0.bookSourceName.isEmpty ? $0.bookSourceUrl : $0.bookSourceName
+                let b = $1.bookSourceName.isEmpty ? $1.bookSourceUrl : $1.bookSourceName
+                return a.localizedStandardCompare(b) == .orderedAscending
+            }
+        case .lastUpdate:
+            list = list.enumerated().sorted { l, r in
+                if l.element.lastUpdateTime != r.element.lastUpdateTime {
+                    return l.element.lastUpdateTime > r.element.lastUpdateTime
+                }
+                return l.offset < r.offset
+            }.map { $0.element }
+        case .respond:
+            // 未测（没搜过）的排最后，保持原顺序
+            list = list.enumerated().sorted { l, r in
+                let a = respondMs[l.element.bookSourceUrl] ?? Int.max
+                let b = respondMs[r.element.bookSourceUrl] ?? Int.max
+                if a != b { return a < b }
+                return l.offset < r.offset
+            }.map { $0.element }
+        }
+        return list
+    }
+
+    /// 只有「手动 + 无筛选 + 无搜索」时列表偏移等于存储偏移，才允许拖动排序
+    private var canReorder: Bool {
+        sortKey == .manual && activeGroup.isEmpty
+            && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var moveHandler: (IndexSet, Int) -> Void {
+        { from, to in store.move(fromOffsets: from, toOffset: to) }
+    }
+
     var body: some View {
         List {
-            ForEach(store.sources) { source in
+            if !isSelecting && !store.sources.isEmpty {
+                filterBar
+            }
+            ForEach(displayed) { source in
                 if isSelecting {
                     selectableRow(source)
                 } else {
@@ -29,11 +129,53 @@ struct SourceListView: View {
                     } label: {
                         rowLabel(source)
                     }
+                    .overlay(alignment: .trailing) {
+                        // 行内启停开关放在 NavigationLink 之外（同订阅源列表），点开关不触发跳转
+                        Toggle("", isOn: Binding(
+                            get: { source.enabled },
+                            set: { _ in store.toggle(source) }
+                        ))
+                        .labelsHidden()
+                        .scaleEffect(0.8)
+                        .padding(.trailing, 6)
+                    }
+                    .contextMenu { rowMenu(source) }
+                    .swipeActions(edge: .leading) {
+                        Button {
+                            store.toggle(source)
+                        } label: {
+                            Label(source.enabled ? "停用" : "启用",
+                                  systemImage: source.enabled ? "pause.circle" : "play.circle")
+                        }
+                        .tint(source.enabled ? .orange : .green)
+                    }
                 }
             }
-            .onDelete(perform: store.delete)
+            .onDelete { offsets in
+                let ids = offsets.map { displayed[$0].bookSourceUrl }
+                store.delete(ids: ids)
+            }
+            .onMove(perform: canReorder ? moveHandler : nil)
         }
-        .navigationTitle("书源（\(store.sources.count)）")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic),
+                    prompt: "书源名 / 网址 / 分组 / 备注")
+        .onAppear { respondMs = SourceResponseTimes.all() }
+        .confirmationDialog(batchConfirm?.label ?? "", isPresented: Binding(
+            get: { batchConfirm != nil },
+            set: { if !$0 { batchConfirm = nil } }
+        ), titleVisibility: .visible) {
+            if let action = batchConfirm {
+                Button(action.enable ? "启用 \(action.ids.count) 个" : "停用 \(action.ids.count) 个",
+                       role: action.enable ? nil : .destructive) {
+                    store.setEnabled(ids: action.ids, action.enable)
+                    batchConfirm = nil
+                }
+            }
+            Button("取消", role: .cancel) { batchConfirm = nil }
+        }
+        .navigationTitle(displayed.count == store.sources.count
+                         ? "书源（\(store.sources.count)）"
+                         : "书源（\(displayed.count)/\(store.sources.count)）")
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 if isSelecting {
@@ -48,8 +190,25 @@ struct SourceListView: View {
                         Button {
                             toggleSelectAll()
                         } label: {
-                            Text(selection.count == store.sources.count ? "取消全选" : "全选")
+                            Text(selection.count == displayed.count && !displayed.isEmpty ? "取消全选" : "全选")
                         }
+                        Menu {
+                            Button {
+                                store.setEnabled(ids: selection, true)
+                                exitSelecting()
+                            } label: {
+                                Label("启用所选", systemImage: "play.circle")
+                            }
+                            Button {
+                                store.setEnabled(ids: selection, false)
+                                exitSelecting()
+                            } label: {
+                                Label("停用所选", systemImage: "pause.circle")
+                            }
+                        } label: {
+                            Text("启停")
+                        }
+                        .disabled(selection.isEmpty)
                         Button {
                             showDeleteConfirm = true
                         } label: {
@@ -170,12 +329,129 @@ struct SourceListView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if sortKey == .respond {
+                Text(respondMs[source.bookSourceUrl].map { "\($0)ms" } ?? "未测")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else if sortKey == .lastUpdate && source.lastUpdateTime > 0 {
+                Text(Self.updateText(source.lastUpdateTime))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             Text(source.typeName)
                 .font(.caption2)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(.quaternary)
                 .clipShape(Capsule())
+            if !isSelecting {
+                // 给行尾覆盖的启停开关留位
+                Color.clear.frame(width: 52, height: 1)
+            }
+        }
+    }
+
+    /// lastUpdateTime 为毫秒时间戳（legado），兼容秒
+    private static func updateText(_ t: Int64) -> String {
+        let seconds = t > 100_000_000_000 ? Double(t) / 1000 : Double(t)
+        let f = DateFormatter()
+        f.dateFormat = "yy-MM-dd"
+        return f.string(from: Date(timeIntervalSince1970: seconds))
+    }
+
+    // MARK: - 筛选 / 排序 / 批量启停
+
+    private var filterBar: some View {
+        HStack(spacing: 10) {
+            Menu {
+                Picker("分组", selection: $groupFilter) {
+                    Text("全部分组").tag("")
+                    Text("未分组").tag(ungroupedFilter)
+                    ForEach(allGroups, id: \.self) { g in
+                        Text(g).tag(g)
+                    }
+                }
+            } label: {
+                Label(groupLabel, systemImage: "folder")
+                    .lineLimit(1)
+            }
+            Menu {
+                Picker("排序", selection: $sortRaw) {
+                    ForEach(SourceSortKey.allCases, id: \.self) { k in
+                        Text(k.rawValue).tag(k.rawValue)
+                    }
+                }
+            } label: {
+                Label(sortKey.rawValue, systemImage: "arrow.up.arrow.down")
+            }
+            Spacer()
+            Menu {
+                let ids = Set(displayed.map { $0.bookSourceUrl })
+                Button {
+                    batchConfirm = BatchAction(ids: ids, enable: true, label: "启用「\(groupLabel)」中的 \(ids.count) 个书源？")
+                } label: {
+                    Label("启用当前列表全部", systemImage: "play.circle")
+                }
+                Button {
+                    batchConfirm = BatchAction(ids: ids, enable: false, label: "停用「\(groupLabel)」中的 \(ids.count) 个书源？")
+                } label: {
+                    Label("停用当前列表全部", systemImage: "pause.circle")
+                }
+                if !allGroups.isEmpty {
+                    Menu("按分组启停") {
+                        ForEach(allGroups, id: \.self) { g in
+                            let gids = Set(store.sources
+                                .filter { SourceGroupLogic.contains($0.bookSourceGroup, group: g) }
+                                .map { $0.bookSourceUrl })
+                            Menu("\(g)（\(gids.count)）") {
+                                Button("启用本组") {
+                                    batchConfirm = BatchAction(ids: gids, enable: true, label: "启用分组「\(g)」的 \(gids.count) 个书源？")
+                                }
+                                Button("停用本组") {
+                                    batchConfirm = BatchAction(ids: gids, enable: false, label: "停用分组「\(g)」的 \(gids.count) 个书源？")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label("批量", systemImage: "switch.2")
+            }
+        }
+        .font(.subheadline)
+        .buttonStyle(.borderless)
+    }
+
+    @ViewBuilder
+    private func rowMenu(_ source: BookSource) -> some View {
+        Button {
+            store.toggle(source)
+        } label: {
+            Label(source.enabled ? "停用" : "启用", systemImage: source.enabled ? "pause.circle" : "play.circle")
+        }
+        if !(source.exploreUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Button {
+                store.setExploreEnabled(!source.enabledExplore, for: source)
+            } label: {
+                Label(source.enabledExplore ? "关闭发现" : "启用发现", systemImage: "safari")
+            }
+        }
+        Button {
+            store.moveToTop(source)
+        } label: {
+            Label("置顶（手动排序）", systemImage: "arrow.up.to.line")
+        }
+        if let url = source.siteURLs.first ?? source.bookSourceURL {
+            Button {
+                UIApplication.shared.open(url)
+            } label: {
+                Label("浏览站点", systemImage: "globe")
+            }
+        }
+        Button(role: .destructive) {
+            store.delete(ids: [source.bookSourceUrl])
+        } label: {
+            Label("删除", systemImage: "trash")
         }
     }
 
@@ -200,10 +476,10 @@ struct SourceListView: View {
     }
 
     private func toggleSelectAll() {
-        if selection.count == store.sources.count {
+        if selection.count == displayed.count && !displayed.isEmpty {
             selection = []
         } else {
-            selection = Set(store.sources.map { $0.bookSourceUrl })
+            selection = Set(displayed.map { $0.bookSourceUrl })
         }
     }
 

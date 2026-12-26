@@ -192,6 +192,38 @@ final class BookSourceStore: ObservableObject {
         persist()
     }
 
+    /// 批量启用 / 停用（按书源 URL 集合），供书源管理按分组或勾选批量操作
+    func setEnabled(ids: Set<String>, _ enabled: Bool) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        for i in sources.indices where ids.contains(sources[i].bookSourceUrl) && sources[i].enabled != enabled {
+            sources[i].enabled = enabled
+            changed = true
+        }
+        if changed { persist() }
+    }
+
+    /// 单源「启用发现」开关
+    func setExploreEnabled(_ enabled: Bool, for source: BookSource) {
+        guard let index = sources.firstIndex(where: { $0.id == source.id }) else { return }
+        sources[index].enabledExplore = enabled
+        persist()
+    }
+
+    /// 手动排序：拖动（仅在「手动」排序且无筛选时可用，偏移即全表偏移）
+    func move(fromOffsets: IndexSet, toOffset: Int) {
+        sources.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        persist()
+    }
+
+    /// 手动排序：置顶
+    func moveToTop(_ source: BookSource) {
+        guard let index = sources.firstIndex(where: { $0.id == source.id }), index > 0 else { return }
+        let item = sources.remove(at: index)
+        sources.insert(item, at: 0)
+        persist()
+    }
+
     /// 批量删除（按书源 URL 集合），供列表勾选后一键删除
     func delete(ids: [String]) {
         guard !ids.isEmpty else { return }

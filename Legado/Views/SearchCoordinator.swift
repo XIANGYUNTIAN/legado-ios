@@ -110,10 +110,14 @@ enum SearchCoordinator {
                 // 把 async 单源搜索桥接为同步，阻塞的是 Operation 线程（plentiful），
                 // 不占用稀缺的协作线程池；协作池仅承载内层网络续体，不再被饿死。
                 var resultPair: [(ExploredBook, String?)] = []
+                let opStart = Date()
                 do {
                     let (books, probeURL) = try Self.runSourceSync(
                         source: source, keyword: keyword, mode: mode, timeout: searchTimeout
                     )
+                    // 成功响应的耗时，供书源管理「按响应时间」排序（失败不计）
+                    let ms = Int(Date().timeIntervalSince(opStart) * 1000)
+                    agg.lock.lock(); agg.respondMs[source.bookSourceUrl] = ms; agg.lock.unlock()
                     // 正常：每项第二元素为 nil（非错误）；源正常返回但 0 命中 → 记录探针 URL
                     resultPair = books.map { ($0, nil) }
                     if books.isEmpty {
@@ -174,6 +178,7 @@ enum SearchCoordinator {
         outcome.errors = agg.errors
         outcome.probeURLs = agg.probeURLs
         let completed = agg.completed
+        SourceResponseTimes.record(agg.respondMs)
 
         let timedOut = completed < total
         let failed = outcome.errors.count
@@ -221,6 +226,7 @@ enum SearchCoordinator {
         var completed = 0
         var stopEnqueue = false
         var seen = Set<String>()
+        var respondMs: [String: Int] = [:]
     }
 
     /// 换源用：单个书源精确搜索（同步阻塞调用线程，**勿在主线程 / 协作线程池调用**，

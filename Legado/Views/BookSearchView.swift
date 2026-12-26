@@ -86,8 +86,18 @@ struct BookSearchView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var keyword = ""
-    @State private var mode: SearchMode = .fuzzy
-    @State private var resultKind: SearchResultKind = .all
+    /// 精准搜索 / 结果类型 / 搜索范围：收进右上 ⋯，并记住上次选择
+    @AppStorage("legado.search.mode") private var modeRaw: String = SearchMode.fuzzy.rawValue
+    @AppStorage("legado.search.resultKind") private var resultKindRaw: String = SearchResultKind.all.rawValue
+    @AppStorage("legado.search.scope") private var scopeRaw: String = "all"
+    @ObservedObject private var history = SearchHistoryStore.shared
+    /// 同书多源：展开的合并组（组键）
+    @State private var expandedGroups: Set<String> = []
+    /// 单源范围选择 sheet / 书源管理 / 逐站诊断区
+    @State private var showScopeSourcePicker = false
+    @State private var showSourceManager = false
+    @State private var showDiagnostics = false
+    @State private var showClearHistoryConfirm = false
     @State private var results: [ExploredBook] = []
     @State private var isSearching = false
     @StateObject private var progressSink = SearchProgressSink()
@@ -100,9 +110,9 @@ struct BookSearchView: View {
     @State private var searchTask: Task<Void, Never>?
     /// 视频结果直达播放（剧集 / 网页兜底二选一）
     @State private var playback: SearchPlaybackRoute?
-    /// 点结果行 → 书籍详情（简介 / 换源 / 加入书架 / 开始阅读）
-    @State private var detailCandidate: Book?
-    @State private var detailIntro: String?
+    /// 点结果行 → 书籍详情（简介 / 换源 / 加入书架 / 开始阅读）；
+    /// 同书多源时带上全部来源，详情页顶部可切换来源
+    @State private var detailGroup: SearchDetailSelection?
     /// 正在做直链解析的目标，用来显示进度并防止重复点击
     @State private var resolvingTarget: URL?
     /// 影视站点通用站内搜索（不依赖书源规则），与规则搜索并行
@@ -124,6 +134,48 @@ struct BookSearchView: View {
 
     private var searchKeyword: String {
         keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var mode: SearchMode { SearchMode(rawValue: modeRaw) ?? .fuzzy }
+    private var resultKind: SearchResultKind { SearchResultKind(rawValue: resultKindRaw) ?? .all }
+    private var scope: SearchScope { SearchScope(raw: scopeRaw) }
+
+    /// 可搜索书源里出现过的分组（搜索范围菜单用）
+    private var searchableGroups: [String] {
+        SourceGroupLogic.allGroups(searchableSources.map { $0.bookSourceGroup })
+    }
+
+    /// 按搜索范围筛出的书源；分组 / 单源已不存在时退回全部
+    private var scopedSources: [BookSource] {
+        switch scope {
+        case .all:
+            return searchableSources
+        case .group(let g):
+            let list = searchableSources.filter { SourceGroupLogic.contains($0.bookSourceGroup, group: g) }
+            return list.isEmpty ? searchableSources : list
+        case .source(let url):
+            let list = searchableSources.filter {
+                BookSource.normalizedURL($0.bookSourceUrl) == BookSource.normalizedURL(url)
+            }
+            return list.isEmpty ? searchableSources : list
+        }
+    }
+
+    /// 范围的可读标签（无效范围显示「全部书源」）
+    private var scopeLabel: String {
+        switch scope {
+        case .all: return "全部书源"
+        case .group(let g):
+            return searchableSources.contains { SourceGroupLogic.contains($0.bookSourceGroup, group: g) }
+                ? "分组：\(g)" : "全部书源"
+        case .source(let url):
+            if let s = searchableSources.first(where: {
+                BookSource.normalizedURL($0.bookSourceUrl) == BookSource.normalizedURL(url)
+            }) {
+                return "书源：" + (s.bookSourceName.isEmpty ? s.bookSourceUrl : s.bookSourceName)
+            }
+            return "全部书源"
+        }
     }
 
     /// 没有 searchUrl / ruleSearch.bookList 的书源根本不进搜索队列。
@@ -289,6 +341,17 @@ struct BookSearchView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    optionsMenu
+                }
+            }
+            .sheet(isPresented: $showScopeSourcePicker) {
+                SearchScopeSourcePicker(sources: searchableSources) { picked in
+                    scopeRaw = SearchScope.source(picked.bookSourceUrl).raw
+                }
+            }
+            .navigationDestination(isPresented: $showSourceManager) {
+                SourceListView()
             }
             .onAppear {
                 if let d = UserDefaults.standard.dictionary(forKey: Self.verdictStoreKey)
@@ -296,11 +359,12 @@ struct BookSearchView: View {
             }
             .onDisappear { searchTask?.cancel() }
             .navigationDestination(isPresented: Binding(
-                get: { detailCandidate != nil },
-                set: { if !$0 { detailCandidate = nil } }
+                get: { detailGroup != nil },
+                set: { if !$0 { detailGroup = nil } }
             )) {
-                if let candidate = detailCandidate {
-                    BookDetailView(book: candidate, intro: detailIntro)
+                if let sel = detailGroup {
+                    SearchBookDetailHost(books: sel.books, initialIndex: sel.index,
+                                         cleanTitle: { cleanTitle($0) })
                 }
             }
             .sheet(item: $playback) { route in
@@ -320,6 +384,10 @@ struct BookSearchView: View {
                     }
                 }
             }
+            .confirmationDialog("清空搜索历史？", isPresented: $showClearHistoryConfirm, titleVisibility: .visible) {
+                Button("清空 \(history.items.count) 条", role: .destructive) { history.clear() }
+                Button("取消", role: .cancel) { }
+            }
             .alert("提示", isPresented: .constant(addedMessage != nil)) {
                 Button("好") { addedMessage = nil }
             } message: {
@@ -333,35 +401,19 @@ struct BookSearchView: View {
     private var searchContent: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                // 匹配模式 + 书源范围
-                HStack {
-                    Text("匹配模式")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("匹配模式", selection: $mode) {
-                        Text("模糊").tag(SearchMode.fuzzy)
-                        Text("精确").tag(SearchMode.precise)
+                // 当前搜索条件（范围 / 精准 / 结果类型）——点开即 ⋯ 同款菜单
+                Menu {
+                    optionsMenuContent
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                        Text("\(scopeLabel)（\(scopedSources.count)）· \(mode == .precise ? "精准" : "模糊") · \(resultKind.rawValue)结果")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down").font(.caption2)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 200)
-                }
-                HStack {
-                    Text("结果范围")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("结果范围", selection: $resultKind) {
-                        ForEach(SearchResultKind.allCases, id: \.self) { kind in
-                            Text(kind.rawValue).tag(kind)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 200)
-                }
-                Text("精确模式遍历全部书源；视频结果点 ▶ 直达播放，未命中可点下方影视站点进站自动搜并播放 · build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                }
                 if siteSearching {
                     Text("正在运行逐站诊断…")
                         .font(.caption2)
@@ -372,7 +424,7 @@ struct BookSearchView: View {
                         .font(.caption2)
                         .foregroundStyle(.green)
                 }
-                if resultKind != .book && !siteTargets.isEmpty {
+                if showDiagnostics && !siteTargets.isEmpty {
                     DisclosureGroup("站内逐站诊断（手动）· " + String(siteDiagnostics.count) + " 站") {
                         if siteSearching {
                             HStack(spacing: 6) {
@@ -448,10 +500,14 @@ struct BookSearchView: View {
                 }
             } else if results.isEmpty && siteResults.isEmpty && sourceErrors.isEmpty && searchSummary.isEmpty
                         && !isSearching && progressSink.text == nil {
-                ContentUnavailableView {
-                    Label("输入关键词开始搜索", systemImage: "text.magnifyingglass")
-                } description: {
-                    Text("将遍历全部可搜索书源，按书名 / 视频名 / 作者匹配")
+                if history.items.isEmpty {
+                    ContentUnavailableView {
+                        Label("输入关键词开始搜索", systemImage: "text.magnifyingglass")
+                    } description: {
+                        Text("将在「\(scopeLabel)」中按书名 / 视频名 / 作者搜索；同一本书的多个来源会合并显示")
+                    }
+                } else {
+                    historyList
                 }
             } else if displayedResults.isEmpty && !hasSiteSection
                         && !isSearching && progressSink.text == nil {
@@ -481,84 +537,13 @@ struct BookSearchView: View {
                             }
                         }
                     }
-                    ForEach(displayedResults) { book in
-                        HStack(alignment: .top, spacing: 12) {
-                            if !book.coverUrl.isEmpty, let coverURL = URLSanitizer.sanitize(book.coverUrl) {
-                                AsyncImage(url: coverURL)
-                                    .frame(width: 44, height: 64)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                            } else {
-                                Rectangle().fill(.quaternary)
-                                    .frame(width: 44, height: 64)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                            }
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(cleanTitle(book.name))
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                if !book.author.isEmpty {
-                                    Text(book.author)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                if !book.lastChapter.isEmpty {
-                                    Text("最新：\(book.lastChapter)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
-                                if !book.intro.isEmpty {
-                                    Text(book.intro)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                                if !book.sourceName.isEmpty {
-                                    Text("来源：\(book.sourceName)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tint)
-                                }
-                            }
-                            Spacer()
-                            if let target = playbackTarget(for: book) {
-                                Button {
-                                    Task { await resolvePlayback(target: target,
-                                                                 name: book.name,
-                                                                 key: book.bookUrl) }
-                                } label: {
-                                    if resolvingTarget == target {
-                                        ProgressView()
-                                    } else {
-                                        Image(systemName: "play.circle.fill")
-                                            .foregroundStyle(.tint)
-                                    }
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(resolvingTarget != nil)
-                            } else if book.intro.hasPrefix("站内搜索"),
-                                      let page = URLSanitizer.sanitize(book.bookUrl) {
-                                // v52：详情页结果明确标成网页入口，不再伪装成可播 ▶
-                                Button {
-                                    playback = .browser(SearchPlayback(url: page,
-                                                                       title: book.name))
-                                } label: {
-                                    Image(systemName: "safari")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                            if !book.intro.hasPrefix("站内搜索") {
-                                Button {
-                                    addToShelf(book)
-                                } label: {
-                                    Image(systemName: "plus.circle.fill")
-                                        .foregroundStyle(.tint)
-                                }
-                                .buttonStyle(.borderless)
+                    ForEach(displayedGroups) { group in
+                        resultRow(group.primary, group: group)
+                        if group.sourceCount > 1 && expandedGroups.contains(group.id) {
+                            ForEach(group.books.dropFirst()) { alt in
+                                sourceAltRow(alt, group: group)
                             }
                         }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                        .onTapGesture { openDetail(book) }
                     }
 
                     if hasSiteSection && displayedResults.isEmpty {
@@ -638,6 +623,256 @@ struct BookSearchView: View {
         }
     }
 
+
+    // MARK: - 合并结果行
+
+    /// 合并组的主行（首个来源的封面 / 简介 / 最新章节 + 来源数）
+    @ViewBuilder
+    private func resultRow(_ book: ExploredBook, group: SearchMergedGroup) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            if !book.coverUrl.isEmpty, let coverURL = URLSanitizer.sanitize(book.coverUrl) {
+                AsyncImage(url: coverURL)
+                    .frame(width: 44, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            } else {
+                Rectangle().fill(.quaternary)
+                    .frame(width: 44, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(cleanTitle(book.name))
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                if !book.author.isEmpty {
+                    Text(book.author)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !book.lastChapter.isEmpty {
+                    Text("最新：\(book.lastChapter)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                if !book.intro.isEmpty {
+                    Text(book.intro)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                sourceLine(book, group: group)
+            }
+            Spacer()
+            if let target = playbackTarget(for: book) {
+                Button {
+                    Task { await resolvePlayback(target: target,
+                                                 name: book.name,
+                                                 key: book.bookUrl) }
+                } label: {
+                    if resolvingTarget == target {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "play.circle.fill")
+                            .foregroundStyle(.tint)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(resolvingTarget != nil)
+            } else if book.intro.hasPrefix("站内搜索"),
+                      let page = URLSanitizer.sanitize(book.bookUrl) {
+                // v52：详情页结果明确标成网页入口，不再伪装成可播 ▶
+                Button {
+                    playback = .browser(SearchPlayback(url: page,
+                                                       title: book.name))
+                } label: {
+                    Image(systemName: "safari")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+            if !book.intro.hasPrefix("站内搜索") {
+                Button {
+                    addToShelf(book)
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .foregroundStyle(.tint)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture { openDetail(group, index: 0) }
+    }
+
+    /// 来源行：单源显示书源名；多源显示「书源名 等 N 个来源」+ 展开箭头
+    @ViewBuilder
+    private func sourceLine(_ book: ExploredBook, group: SearchMergedGroup) -> some View {
+        if group.sourceCount > 1 {
+            Button {
+                if expandedGroups.contains(group.id) { expandedGroups.remove(group.id) }
+                else { expandedGroups.insert(group.id) }
+            } label: {
+                HStack(spacing: 4) {
+                    Text("\(book.sourceName) 等 \(group.sourceCount) 个来源")
+                    Image(systemName: expandedGroups.contains(group.id) ? "chevron.up" : "chevron.down")
+                }
+                .font(.caption2)
+                .foregroundStyle(.tint)
+            }
+            .buttonStyle(.borderless)
+        } else if !book.sourceName.isEmpty {
+            Text("来源：\(book.sourceName)")
+                .font(.caption2)
+                .foregroundStyle(.tint)
+        }
+    }
+
+    /// 展开后的其他来源行：点行进该来源的详情，+ 用该来源加入书架
+    private func sourceAltRow(_ book: ExploredBook, group: SearchMergedGroup) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.turn.down.right")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(book.sourceName.isEmpty ? book.sourceId : book.sourceName)
+                    .font(.caption)
+                if !book.lastChapter.isEmpty {
+                    Text("最新：\(book.lastChapter)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            if !book.intro.hasPrefix("站内搜索") {
+                Button {
+                    addToShelf(book)
+                } label: {
+                    Image(systemName: "plus.circle")
+                        .foregroundStyle(.tint)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.leading, 56)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let idx = group.books.firstIndex(where: { $0.id == book.id }) {
+                openDetail(group, index: idx)
+            }
+        }
+    }
+
+    // MARK: - ⋯ 搜索选项
+
+    private var optionsMenu: some View {
+        Menu {
+            optionsMenuContent
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+    }
+
+    @ViewBuilder
+    private var optionsMenuContent: some View {
+        Toggle(isOn: Binding(
+            get: { mode == .precise },
+            set: { modeRaw = ($0 ? SearchMode.precise : SearchMode.fuzzy).rawValue }
+        )) {
+            Label("精准搜索", systemImage: "scope")
+        }
+        Picker(selection: $resultKindRaw) {
+            ForEach(SearchResultKind.allCases, id: \.self) { kind in
+                Text(kind.rawValue + "结果").tag(kind.rawValue)
+            }
+        } label: {
+            Label("结果类型", systemImage: "square.stack")
+        }
+        .pickerStyle(.menu)
+        Menu {
+            Button {
+                scopeRaw = SearchScope.all.raw
+            } label: {
+                if scope == .all { Label("全部书源", systemImage: "checkmark") } else { Text("全部书源") }
+            }
+            if !searchableGroups.isEmpty {
+                Menu("按分组") {
+                    ForEach(searchableGroups, id: \.self) { g in
+                        Button {
+                            scopeRaw = SearchScope.group(g).raw
+                        } label: {
+                            if scope == .group(g) { Label(g, systemImage: "checkmark") } else { Text(g) }
+                        }
+                    }
+                }
+            }
+            Button("选择单个书源…") { showScopeSourcePicker = true }
+        } label: {
+            Label("搜索范围：" + scopeLabel, systemImage: "books.vertical")
+        }
+        Divider()
+        Button {
+            showSourceManager = true
+        } label: {
+            Label("书源管理", systemImage: "server.rack")
+        }
+        if !siteTargets.isEmpty {
+            Button {
+                showDiagnostics.toggle()
+            } label: {
+                Label(showDiagnostics ? "隐藏逐站诊断" : "逐站诊断", systemImage: "stethoscope")
+            }
+        }
+        if !history.items.isEmpty {
+            Button(role: .destructive) {
+                showClearHistoryConfirm = true
+            } label: {
+                Label("清空搜索历史", systemImage: "trash")
+            }
+        }
+    }
+
+    // MARK: - 搜索历史
+
+    private var historyList: some View {
+        List {
+            Section {
+                ForEach(history.items, id: \.self) { item in
+                    Button {
+                        keyword = item
+                        runSearch()
+                    } label: {
+                        HStack {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .foregroundStyle(.secondary)
+                            Text(item)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "arrow.up.left")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            history.remove(item)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("搜索历史")
+                    Spacer()
+                    Button("清空") { showClearHistoryConfirm = true }
+                        .font(.caption)
+                }
+            }
+        }
+        .listStyle(.plain)
+    }
+
     // MARK: - 结果范围筛选
 
     /// 搜索结果本身不带类型字段。v45 前只靠「来源书源 isVideoLike」这一个启发式，
@@ -674,6 +909,21 @@ struct BookSearchView: View {
         // 全源并发的完成顺序不等于相关度；把精确命中提到最前面，免得要找的剧
         // 被几十条小说命中压在列表底部。
         return valid.sorted { relevance($0, k) > relevance($1, k) }
+    }
+
+    /// 同书多源合并（书名 + 作者规范化后相同），legado 式排序：
+    /// 全等 > 包含 > 其余，档内按来源数降序。站内网页入口不参与合并。
+    private var displayedGroups: [SearchMergedGroup] {
+        let list = displayedResults
+        let merged = SearchResultMerger.merge(
+            list,
+            name: { $0.intro.hasPrefix("站内搜索") ? "" : cleanTitle($0.name) },
+            author: { $0.author },
+            source: { $0.sourceId })
+        return SearchResultMerger.ranked(merged, keyword: searchKeyword).map {
+            SearchMergedGroup(id: $0.key + "#" + ($0.items.first?.bookUrl ?? ""), books: $0.items,
+                              sourceCount: max(1, $0.sourceCount))
+        }
     }
 
     private func relevance(_ book: ExploredBook, _ k: String) -> Int {
@@ -830,7 +1080,9 @@ struct BookSearchView: View {
     private func runSearch() {
         let trimmedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKeyword.isEmpty else { return }
-        let allSources = searchableSources
+        let allSources = scopedSources
+        history.add(trimmedKeyword)
+        expandedGroups = []
         // 视频 / 图片源优先入队：命中达标停止入队时不会被整批跳过
         let sources = allSources.filter { $0.isVideoLike || $0.isComicLike }
             + allSources.filter { !($0.isVideoLike || $0.isComicLike) }
@@ -958,13 +1210,15 @@ struct BookSearchView: View {
         progressSink.text = nil
     }
 
-    /// 结果行点按 → 书籍详情。站内网页入口（无书源规则可读）不进详情。
-    private func openDetail(_ book: ExploredBook) {
-        guard !book.intro.hasPrefix("站内搜索"), !book.sourceId.isEmpty, !book.bookUrl.isEmpty else { return }
-        var candidate = Book.candidate(from: book)
-        candidate.title = cleanTitle(book.name).isEmpty ? candidate.title : cleanTitle(book.name)
-        detailIntro = book.intro
-        detailCandidate = candidate
+    /// 结果行点按 → 书籍详情（带同书全部来源，详情顶部可切换）。站内网页入口（无书源规则可读）不进详情。
+    private func openDetail(_ group: SearchMergedGroup, index: Int) {
+        let usable = group.books.filter {
+            !$0.intro.hasPrefix("站内搜索") && !$0.sourceId.isEmpty && !$0.bookUrl.isEmpty
+        }
+        guard !usable.isEmpty, !group.books.isEmpty else { return }
+        let target = group.books.indices.contains(index) ? group.books[index] : group.books[0]
+        let idx = usable.firstIndex(where: { $0.id == target.id }) ?? 0
+        detailGroup = SearchDetailSelection(books: usable, index: idx)
     }
 
     private func addToShelf(_ book: ExploredBook) {
@@ -1155,5 +1409,130 @@ struct BookSearchView: View {
         if let url = URLSanitizer.sanitize(relative) { return url }
         guard let base else { return nil }
         return URL(string: relative, relativeTo: base)?.absoluteURL
+    }
+}
+
+
+// MARK: - 同书多源合并：视图模型与详情容器
+
+/// 合并后的一本书（同书名 + 作者的全部来源；books[0] 为主来源）
+struct SearchMergedGroup: Identifiable {
+    let id: String
+    let books: [ExploredBook]
+    let sourceCount: Int
+    var primary: ExploredBook { books[0] }
+}
+
+/// 打开详情时选中的来源
+struct SearchDetailSelection {
+    let books: [ExploredBook]
+    let index: Int
+}
+
+/// 搜索结果详情容器：顶部「来源」切换条 + 选中来源的 BookDetailView（不改 BookDetailView 本身）。
+struct SearchBookDetailHost: View {
+    let books: [ExploredBook]
+    let cleanTitle: (String) -> String
+    @State private var index: Int
+
+    init(books: [ExploredBook], initialIndex: Int, cleanTitle: @escaping (String) -> String) {
+        self.books = books
+        self.cleanTitle = cleanTitle
+        _index = State(initialValue: books.indices.contains(initialIndex) ? initialIndex : 0)
+    }
+
+    private var current: ExploredBook { books[index] }
+
+    private var candidate: Book {
+        var c = Book.candidate(from: current)
+        let t = cleanTitle(current.name)
+        if !t.isEmpty { c.title = t }
+        return c
+    }
+
+    var body: some View {
+        BookDetailView(book: candidate, intro: current.intro)
+            .id(current.id)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if books.count > 1 {
+                    sourceBar
+                }
+            }
+    }
+
+    private var sourceBar: some View {
+        Menu {
+            ForEach(Array(books.enumerated()), id: \.element.id) { i, b in
+                Button {
+                    index = i
+                } label: {
+                    let name = b.sourceName.isEmpty ? b.sourceId : b.sourceName
+                    let latest = b.lastChapter.isEmpty ? "" : " · " + b.lastChapter
+                    if i == index {
+                        Label(name + latest, systemImage: "checkmark")
+                    } else {
+                        Text(name + latest)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.branch")
+                Text("来源：" + (current.sourceName.isEmpty ? current.sourceId : current.sourceName))
+                    .lineLimit(1)
+                Text("共 \(books.count) 个")
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.down")
+                    .font(.caption2)
+            }
+            .font(.footnote)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+/// 搜索范围：选择单个书源（可搜索书源较多，用可检索列表而非菜单）
+struct SearchScopeSourcePicker: View {
+    let sources: [BookSource]
+    let onPick: (BookSource) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private var filtered: [BookSource] {
+        sources.filter {
+            SourceGroupLogic.matches(query: query, fields: [
+                $0.bookSourceName, $0.bookSourceUrl, $0.bookSourceGroup ?? ""
+            ])
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(filtered) { s in
+                Button {
+                    onPick(s)
+                    dismiss()
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(s.bookSourceName.isEmpty ? s.bookSourceUrl : s.bookSourceName)
+                            .foregroundStyle(.primary)
+                        Text(s.bookSourceGroup ?? "未分组")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .searchable(text: $query, prompt: "书源名 / 网址 / 分组")
+            .navigationTitle("选择书源")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
     }
 }
