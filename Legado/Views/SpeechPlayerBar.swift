@@ -6,9 +6,8 @@ import AVFoundation
 struct SpeechPlayerBar: View {
     @ObservedObject var tts: SpeechController
     var foreground: Color = .primary
-
-    private let rates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
-    private let timers: [Int] = [15, 30, 45, 60, 90]
+    /// 嵌入阅读器底栏时不画自己的卡片背景（底栏已有材质背景）
+    var embedded: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -71,49 +70,7 @@ struct SpeechPlayerBar: View {
                     .disabled(tts.chapterIndex + 1 >= tts.chapterCount)
 
                 Menu {
-                    Section("语速") {
-                        ForEach(rates, id: \.self) { rate in
-                            Button {
-                                tts.rateMultiplier = rate
-                            } label: {
-                                if abs(tts.rateMultiplier - rate) < 0.01 {
-                                    Label(Self.rateText(rate), systemImage: "checkmark")
-                                } else {
-                                    Text(Self.rateText(rate))
-                                }
-                            }
-                        }
-                    }
-                    Section("音色") {
-                        Button {
-                            tts.voiceIdentifier = nil
-                        } label: {
-                            if tts.voiceIdentifier == nil {
-                                Label("系统默认（中文）", systemImage: "checkmark")
-                            } else {
-                                Text("系统默认（中文）")
-                            }
-                        }
-                        ForEach(SpeechController.availableVoices, id: \.identifier) { voice in
-                            Button {
-                                tts.voiceIdentifier = voice.identifier
-                            } label: {
-                                if tts.voiceIdentifier == voice.identifier {
-                                    Label(Self.voiceName(voice), systemImage: "checkmark")
-                                } else {
-                                    Text(Self.voiceName(voice))
-                                }
-                            }
-                        }
-                    }
-                    Section("定时停止") {
-                        ForEach(timers, id: \.self) { minutes in
-                            Button("\(minutes) 分钟") { tts.setSleepTimer(minutes: minutes) }
-                        }
-                        if tts.hasSleepTimer {
-                            Button("取消定时", role: .destructive) { tts.setSleepTimer(minutes: nil) }
-                        }
-                    }
+                    SpeechOptionsMenuContent(tts: tts)
                 } label: {
                     Image(systemName: "slider.horizontal.3")
                         .frame(width: 44, height: 44)
@@ -124,8 +81,8 @@ struct SpeechPlayerBar: View {
             .foregroundStyle(foreground)
             .frame(maxWidth: .infinity)
         }
-        .padding(12)
-        .background(.ultraThinMaterial)
+        .padding(embedded ? 0 : 12)
+        .background(embedded ? AnyShapeStyle(Color.clear) : AnyShapeStyle(Material.ultraThinMaterial))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
@@ -135,20 +92,6 @@ struct SpeechPlayerBar: View {
                 .font(.system(size: size))
                 .frame(maxWidth: .infinity, minHeight: 44)
         }
-    }
-
-    private static func rateText(_ rate: Double) -> String {
-        rate == 1.0 ? "1.0×（正常）" : String(format: "%g×", rate)
-    }
-
-    private static func voiceName(_ voice: AVSpeechSynthesisVoice) -> String {
-        let quality: String
-        switch voice.quality {
-        case .enhanced: quality = "（增强）"
-        case .premium: quality = "（高级）"
-        default: quality = ""
-        }
-        return "\(voice.name) \(voice.language)\(quality)"
     }
 
     private static func format(_ seconds: TimeInterval) -> String {

@@ -180,7 +180,19 @@ struct BookReaderView: View {
     @State private var showChapterList = false
     /// 目录倒序（仅本次阅读会话）
     @State private var chapterListReversed = false
-    @State private var showSettings = false
+    /// 当前打开的设置面板（界面 / 设置）；nil = 未打开
+    @State private var activePanel: ReaderSettingsPanel.Kind? = nil
+    /// 顶栏书名 → 书籍详情（只读）
+    @State private var showBookDetail = false
+    /// 顶栏 ⋯「打开原网页」
+    @State private var webPage: ReaderWebPage? = nil
+    /// 音量键翻页（实验；仅左右翻页模式）
+    @State private var volumePager = VolumeKeyPager()
+    /// 程序翻页令牌（音量键）
+    @State private var turnToken = 0
+    @State private var turnForward = true
+    /// 替换净化总开关（顶栏 ⋯ 快捷开关）
+    @ObservedObject private var replaceStore = ReplaceRuleStore.shared
     @State private var didLoad = false
     /// 显式切章时 +1，触发滚动到顶部（章节追加/前插不触发，避免打断阅读）
     @State private var scrollToTopTrigger = 0
@@ -216,8 +228,8 @@ struct BookReaderView: View {
     @State private var retryingChapters: Set<Int> = []
     /// 当前书的后台章节加载器：一本书一个 RuleEngine / JSContext（审计 #1 / #19）
     @State private var loader: ChapterLoader? = nil
-    /// 沉浸模式下的控制层显隐（单击中央切换）。注意：这是运行时状态，非持久化设置。
-    @State private var immersiveChromeVisible = false
+    /// 阅读菜单（顶栏 + 底栏）显隐：默认收起，点中央呼出 / 收起（legado 默认行为）。运行时状态，不持久化。
+    @State private var menuVisible = false
     /// 排版重排令牌：任一阅读设置变化时自增，驱动 PagedReaderView 强制重排
     /// （改字号/字距/行距/背景/日夜间 → 当前页立即重新分页，不再「仅往后翻页才生效」）。
     @State private var reflowToken = 0
@@ -316,80 +328,92 @@ struct BookReaderView: View {
     @ViewBuilder
     private var bodyContent: some View {
         NavigationStack {
-            Group {
-                if isLoading {
-                    ProgressView(loadingText)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let error = errorMessage {
-                    VStack(spacing: 18) {
-                        ContentUnavailableView {
-                            Label("读取失败", systemImage: "exclamation.triangle")
-                        } description: {
-                            Text(error)
+            readerScreen
+        }
+        // 外层（书架 push / 迷你条 fullScreenCover）的导航栏同样隐藏：菜单由自绘顶栏承担，唯一出口是顶栏「返回」
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+    }
+
+    /// 阅读页 = 正文 + 菜单层 + 弹出层 + 生命周期 + 变化监听。
+    /// 拆成几段泛型函数：body 原本的一长串修饰符已触及类型检查上限。
+    private var readerScreen: some View {
+        let layered = chromeLayers(mainContent)
+        let presented = presentations(layered)
+        let observed = lifecycleHandlers(presented)
+        return changeHandlers(observed)
+    }
+
+    @ViewBuilder
+    private var mainContent: some View {
+        if isLoading {
+            ProgressView(loadingText)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let error = errorMessage {
+            errorContent(error)
+        } else if !comicPages.isEmpty {
+            ComicPagesView(pages: comicPages,
+                           headers: comicHeaders,
+                           title: currentChapter?.title ?? book.displayTitle,
+                           referer: comicReferer,
+                           onTap: { handleMenuTap() })
+        } else {
+            // 正文区：按翻页模式渲染。滚动模式的「点中央呼出菜单」由这里的 SpatialTapGesture 处理；
+            // 页面模式（PagedReaderView）由原生 UITapGestureRecognizer 处理（SwiftUI 手势会被翻页手势吞掉）。
+            GeometryReader { geo in
+                readerContent
+                    .simultaneousGesture(
+                        SpatialTapGesture().onEnded { value in
+                            handleScrollTap(at: value.location, in: geo.size)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        HStack(spacing: 12) {
-                            Button("重试") { load() }
-                                .buttonStyle(.borderedProminent)
-                            if canSwitchSource {
-                                Button("换源") { showSourceSwitch = true }
-                                    .buttonStyle(.bordered)
-                            }
-                        }
-                        .padding(.bottom, 40)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if !comicPages.isEmpty {
-                    ComicPagesView(pages: comicPages,
-                                   headers: comicHeaders,
-                                   title: currentChapter?.title ?? book.displayTitle,
-                                   referer: comicReferer)
-                } else {
-                    // 正文区：按翻页模式渲染。沉浸模式下用 GeometryReader 包裹以获取尺寸，
-                    // 通过 SpatialTapGesture 识别「单击中央」切换控制层显隐（沉浸式交互）。
-                    GeometryReader { geo in
-                        readerContent
-                            .simultaneousGesture(
-                                SpatialTapGesture().onEnded { value in
-                                    // 页面模式（PagedReaderView）的中央切换由原生 UITapGestureRecognizer 处理，
-                                    // 因为 SwiftUI 手势会被 UIPageViewController 的 pan/卷页手势吞掉；
-                                    // 滚动模式下才由这里的 SpatialTapGesture 处理。
-                                    guard settings.isImmersive, settings.pageMode == .scroll else { return }
-                                    let size = geo.size
-                                    if abs(value.location.x - size.width / 2) < size.width / 6 &&
-                                       abs(value.location.y - size.height / 2) < size.height / 3 {
-                                        immersiveChromeVisible.toggle()
-                                    }
-                                }
-                            )
-                    }
+                    )
+            }
+        }
+    }
+
+    private func errorContent(_ error: String) -> some View {
+        VStack(spacing: 18) {
+            ContentUnavailableView {
+                Label("读取失败", systemImage: "exclamation.triangle")
+            } description: {
+                Text(error)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack(spacing: 12) {
+                Button("重试") { load() }
+                    .buttonStyle(.borderedProminent)
+                if canSwitchSource {
+                    Button("换源") { showSourceSwitch = true }
+                        .buttonStyle(.bordered)
                 }
             }
+            .padding(.bottom, 40)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 菜单层：顶栏 / 底栏以 overlay 叠在正文上（呼出、收起不改变正文尺寸 → 不重新分页）；
+    /// 设置面板与听书悬浮条走底部 safeAreaInset（正文上移，面板不遮挡 → 实时预览可见）。
+    private func chromeLayers<V: View>(_ content: V) -> some View {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(settings.effectiveBackground)
-            .safeAreaInset(edge: .bottom) {
-                // 设置面板打开时以底部 inset 承载（正文自动上移，面板不遮挡正文 → live preview 可见）；
-                // 否则显示阅读工具栏（沉浸时按 chrome 显隐）。听书时控制条常驻其上。
-                VStack(spacing: 8) {
-                    if listeningHere {
-                        if !follow.isFollowing {
-                            listeningBrowseButtons
-                                .padding(.horizontal, 12)
-                        }
-                        SpeechPlayerBar(tts: tts, foreground: settings.effectiveForeground)
-                            .padding(.horizontal, 12)
-                    }
-                    if showSettings {
-                        ReaderSettingsPanel(settings: settings, onClose: { showSettings = false })
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 8)
-                    } else if chromeVisible {
-                        readerToolbar
-                    }
-                }
-            }
+            .safeAreaInset(edge: .bottom) { bottomInset }
+            .overlay(alignment: .top) { topChrome }
+            .overlay(alignment: .bottom) { bottomChrome }
             .overlay(alignment: .top) { sourceSwitchBannerView }
+            .animation(.easeInOut(duration: 0.2), value: menuVisible)
+            .toolbar(.hidden, for: .navigationBar)
+            .toolbar(.hidden, for: .tabBar)
+            .navigationBarBackButtonHidden(true)
+            // 状态栏阅读中恒隐藏：显隐状态栏在无刘海机型上会改变安全区 → 每次呼出菜单都要重新分页
+            .statusBarHidden(true)
+    }
+
+    private func presentations<V: View>(_ content: V) -> some View {
+        content
             .sheet(isPresented: $showSourceSwitch) {
                 SourceSwitchView(book: progressSnapshot(), pageOffset: lastPageOffset) { prepared in
                     Task { @MainActor in
@@ -407,76 +431,22 @@ struct BookReaderView: View {
                     ShareSheet(items: [url])
                 }
             }
-            .navigationTitle(currentChapter?.title ?? book.displayTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.hidden, for: .tabBar)
-            // 全阅读器只保留一个退出入口：隐藏系统返回按钮，由下面唯一的「返回」承担。
-            // 加载 / 错误 / 漫画态 chromeVisible 强制为 true，保证该按钮始终可见可用。
-            .navigationBarBackButtonHidden(true)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button {
-                        dismiss()   // 阅读位置由 .onDisappear 统一保存
-                    } label: {
-                        Label("返回", systemImage: "chevron.left")
-                    }
+            .sheet(isPresented: $showBookDetail) {
+                NavigationStack {
+                    BookDetailView(book: progressSnapshot(), fromReader: true)
                 }
-                if canSwitchSource {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Menu {
-                            Button {
-                                showSourceSwitch = true
-                            } label: {
-                                Label("换源", systemImage: "arrow.triangle.2.circlepath")
-                            }
-                            if let rec = book.sourceSwitch, rec.sourceId?.isEmpty == false {
-                                Button {
-                                    revertSourceSwitch()
-                                } label: {
-                                    Label("切回原书源「\(rec.originName ?? "上一个书源")」",
-                                          systemImage: "arrow.uturn.backward")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                        }
-                    }
-                }
+                .environmentObject(bookStore)
+                .environmentObject(sourceStore)
             }
-            .toolbar(chromeVisible ? .visible : .hidden, for: .navigationBar)
-            .statusBarHidden(!chromeVisible)
-            // 排版设置变化（字号/字距/行距/背景/日夜间/字体等）→ 记录当前页字符 offset →
-            // 自增重排令牌。令牌驱动 PagedReaderView 的 .id() **全量重建**（等价于「退出返回」的
-            // 全新 makeUIViewController），确保在当前页**立即**生效。
-            // 注：用 onChange(排版指纹) 而非 onReceive(objectWillChange) —— 后者在属性**改前**触发，
-            // 且对非排版设置（翻页模式/动画/沉浸）也误触发重建，故排除。
-            .onChange(of: layoutFingerprint) { _, _ in
-                if settings.pageMode == .page {
-                    restorePageOffset = lastPageOffset
-                }
-                reflowToken += 1
+            .sheet(item: $webPage) { page in
+                SourceBrowserView(title: page.title, initialURL: page.url)
             }
-            // 沉浸「单击中央」切换控制层显隐（chromeVisible）会改变 safe area → 阅读区尺寸变化。
-            // 与排版设置一致，纳入 .id 全量重建并定位当前页——否则依赖 viewDidLayoutSubviews 的
-            // 尺寸回调（chrome 显隐动画下时序不可靠），页面内容不保持当前页。
-            .onChange(of: immersiveChromeVisible) { _, _ in
-                if settings.pageMode == .page {
-                    restorePageOffset = lastPageOffset
-                }
-                reflowToken += 1
-            }
-            // 开关沉浸模式（settings.isImmersive）同样改变 chrome 显隐 → 尺寸变化：
-            // 一并纳入 .id 重建（双保险），避免仅依赖 viewDidLayoutSubviews 时序。
-            .onChange(of: settings.isImmersive) { _, _ in
-                if settings.pageMode == .page {
-                    restorePageOffset = lastPageOffset
-                }
-                reflowToken += 1
-            }
+    }
+
+    private func lifecycleHandlers<V: View>(_ content: V) -> some View {
+        content
             // 替换规则变化：已加载章节按新规则重新生成显示文本（审计 #26）
             .onReceive(Self.replaceRulesChanged) { _ in reapplyReplaceRules() }
-            // 退出阅读器：取消在跑的下载（审计 #22）
-            .onDisappear { downloadTask?.cancel() }
             .onAppear {
                 if !countedVisible {
                     countedVisible = true
@@ -487,8 +457,11 @@ struct BookReaderView: View {
                     didLoad = true
                     load()
                 }
+                updateVolumePager()
             }
             .onDisappear {
+                // 退出阅读器：取消在跑的下载（审计 #22）
+                downloadTask?.cancel()
                 saveCurrentPagePosition()
                 // 不再停止朗读：退出阅读页后由会话继续（后台听书 + 迷你条），并把朗读位置落盘
                 if countedVisible {
@@ -496,30 +469,48 @@ struct BookReaderView: View {
                     listening.readerDisappeared(token: listenToken)
                 }
                 listenToken = nil
+                volumePager.stop()
+            }
+            // 屏幕常亮 / 自定义亮度：进入应用，离开恢复
+            .readerSessionEffects()
+    }
+
+    private func changeHandlers<V: View>(_ content: V) -> some View {
+        content
+            // 排版设置变化（字号/字距/行距/背景/日夜间/字体等）→ 记录当前页字符 offset →
+            // 自增重排令牌。令牌驱动 PagedReaderView 的 .id() **全量重建**，确保在当前页**立即**生效。
+            .onChange(of: layoutFingerprint) { _, _ in
+                if settings.pageMode == .page {
+                    restorePageOffset = lastPageOffset
+                }
+                reflowToken += 1
             }
             .onChange(of: tts.paragraphIndex) { _, _ in followSpeechInPagedMode() }
             .onChange(of: tts.paragraphs.count) { _, _ in followSpeechInPagedMode() }
             // 长段落按字跟页：控制器节流发布段内朗读位置（不走 @Published，避免整页重算）
             .onReceive(tts.speakingOffsetSubject) { offset in followSpeechInPagedMode(bodyOffset: offset) }
-            .onChange(of: settings.pageMode) { _, mode in
-                if mode == .page {
-                    // 滚动模式下跟踪到的位置先落盘（审计 #9），保证分页模式定位到同一章同一处
-                    if scrollTracker.hasScrolled {
-                        PagePositionStore.shared.save(bookId: book.id, chapter: currentIndex, offset: lastPageOffset)
-                    }
-                    // 进入分页模式：恢复退出前页位置（章内字符偏移），并预取当前章正文避免空白。
-                    restorePageOffset = PagePositionStore.shared.offset(bookId: book.id, chapter: currentIndex)
-                    // 同步 lastPageOffset：PagedReaderView 重建（排版设置变化）时以此定位当前页
-                    lastPageOffset = restorePageOffset ?? 0
-                    let idx = currentIndex
-                    if chapters.indices.contains(idx), chapters[idx].text == nil, !chapters[idx].isImagePage {
-                        Task { _ = await ensureChapterText(idx) }
-                    }
-                } else {
-                    // 切回滚动模式：以当前章节重建滚动窗口，避免 segments 过时
-                    switchTo(index: currentIndex)
-                }
+            .onChange(of: settings.pageMode) { _, mode in pageModeChanged(mode) }
+            .onChange(of: volumePagerWanted) { _, _ in updateVolumePager() }
+    }
+
+    @MainActor
+    private func pageModeChanged(_ mode: ReaderSettings.PageMode) {
+        if mode == .page {
+            // 滚动模式下跟踪到的位置先落盘（审计 #9），保证分页模式定位到同一章同一处
+            if scrollTracker.hasScrolled {
+                PagePositionStore.shared.save(bookId: book.id, chapter: currentIndex, offset: lastPageOffset)
             }
+            // 进入分页模式：恢复退出前页位置（章内字符偏移），并预取当前章正文避免空白。
+            restorePageOffset = PagePositionStore.shared.offset(bookId: book.id, chapter: currentIndex)
+            // 同步 lastPageOffset：PagedReaderView 重建（排版设置变化）时以此定位当前页
+            lastPageOffset = restorePageOffset ?? 0
+            let idx = currentIndex
+            if chapters.indices.contains(idx), chapters[idx].text == nil, !chapters[idx].isImagePage {
+                Task { _ = await ensureChapterText(idx) }
+            }
+        } else {
+            // 切回滚动模式：以当前章节重建滚动窗口，避免 segments 过时
+            switchTo(index: currentIndex)
         }
     }
 
@@ -569,8 +560,12 @@ struct BookReaderView: View {
                 followToken: ttsFollowToken,
                 // 用户手动翻页（非跟读翻页）：决定继续跟读还是进入自由浏览
                 onUserPageTurn: { chapterIdx, range in handleUserPageTurn(chapterIdx, range) },
-                // 沉浸「单击中央」：页面模式下由原生 tap 手势触发
-                onImmersiveTap: { immersiveChromeVisible.toggle() }
+                // 点中央呼出 / 收起菜单；菜单或面板打开时点任意处只收起，不翻页
+                onCenterTap: { handleMenuTap() },
+                menuVisible: menuVisible || activePanel != nil,
+                // 音量键翻页
+                turnToken: turnToken,
+                turnForward: turnForward
             )
             // UIPageViewController 的 transitionStyle 仅在 init 时生效：
             // 排版设置变化（reflowToken）或动画切换（pageAnimation）时以 .id 强制重建。
@@ -789,15 +784,6 @@ struct BookReaderView: View {
         chapters[safe: currentIndex]
     }
 
-    /// 控制层（导航栏 / 状态栏 / 底部工具栏）是否可见：
-    /// 非沉浸恒可见；沉浸时由「单击中央」切换（immersiveChromeVisible）。
-    private var chromeVisible: Bool {
-        // 加载中 / 读取失败 / 漫画图片页强制显示导航栏：否则沉浸模式下控制层隐藏，
-        // 这些页面既没有系统返回按钮也没有自定义按钮，用户会被卡在这一页。
-        if isLoading || errorMessage != nil || !comicPages.isEmpty { return true }
-        return !settings.isImmersive || immersiveChromeVisible
-    }
-
     /// 退出阅读时保存页位置（章 + 当前页字符偏移），下次进入恢复到退出前页面
     /// 滚动模式：lastPageOffset 由 updateScrollProgress 随顶部可见章节一起更新，章与偏移始终配对，
     /// 不会把旧章的偏移存到新章上（审计 #9）。
@@ -807,83 +793,6 @@ struct BookReaderView: View {
             updateScrollProgress()
         }
         PagePositionStore.shared.save(bookId: book.id, chapter: currentIndex, offset: lastPageOffset)
-    }
-
-    // MARK: - 工具栏（上一章 / 下一章）
-
-    private var readerToolbar: some View {
-        HStack(spacing: 4) {
-            Button {
-                userJump(to: currentIndex - 1)
-            } label: {
-                Image(systemName: "chevron.up")
-                    .frame(width: 44, height: 44)
-            }
-            .disabled(currentIndex <= 0)
-            .foregroundStyle(settings.effectiveForeground)
-
-            Button {
-                showChapterList = true
-            } label: {
-                Image(systemName: "list.bullet")
-                Text(currentChapter?.title ?? "目录")
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .foregroundStyle(settings.effectiveForeground)
-
-            Button {
-                userJump(to: currentIndex + 1)
-            } label: {
-                Image(systemName: "chevron.down")
-                    .frame(width: 44, height: 44)
-            }
-            .disabled(chapters.isEmpty || currentIndex >= chapters.count - 1)
-            .foregroundStyle(settings.effectiveForeground)
-
-            Spacer(minLength: 8)
-
-            Button {
-                // 沉浸式开关：进入沉浸默认全屏干净；退出沉浸恢复控制层可见
-                settings.isImmersive.toggle()
-                settings.save()
-                immersiveChromeVisible = false
-            } label: {
-                Image(systemName: settings.isImmersive ? "rectangle.inset.filled" : "rectangle")
-                    .frame(width: 44, height: 44)
-            }
-            .foregroundStyle(settings.effectiveForeground)
-
-            Button {
-                startListening()
-            } label: {
-                Image(systemName: listeningHere ? "headphones.circle.fill" : "headphones")
-                    .frame(width: 44, height: 44)
-            }
-            .disabled(chapters.isEmpty)
-            .foregroundStyle(settings.effectiveForeground)
-
-            Button {
-                showSettings = true
-            } label: {
-                Image(systemName: "a.circle")
-                    .frame(width: 44, height: 44)
-            }
-            .foregroundStyle(settings.effectiveForeground)
-
-            Button {
-                showDownload = true
-            } label: {
-                Image(systemName: "square.and.arrow.down")
-                    .frame(width: 44, height: 44)
-            }
-            .foregroundStyle(settings.effectiveForeground)
-        }
-        .font(.caption)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial)
-        .clipShape(Capsule())
     }
 
     // MARK: - 听书
@@ -1072,7 +981,7 @@ struct BookReaderView: View {
         beginListening(chapter: currentIndex, bodyOffset: visibleBodyOffset())
     }
 
-    /// 自由浏览时显示在播放条上方的两个按钮
+    /// 自由浏览时显示在底栏播放控件上方的两个按钮（菜单打开时）
     private var listeningBrowseButtons: some View {
         HStack(spacing: 10) {
             let direction = ListeningFollowTracker.direction(
@@ -1094,8 +1003,6 @@ struct BookReaderView: View {
         .font(.subheadline.weight(.medium))
         .buttonStyle(.bordered)
         .controlSize(.small)
-        .padding(8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     // MARK: - 章节目录
@@ -2272,6 +2179,374 @@ struct BookReaderView: View {
         chapterErrors[chapterIndex] = nil
         Task { _ = await ensureChapterText(chapterIndex) }
     }
+}
+
+// MARK: - 阅读菜单（Phase 2：顶栏 / 底栏 / 听书悬浮条 / 设置面板）
+
+extension BookReaderView {
+    // MARK: 显隐
+
+    /// 顶栏：菜单打开，或加载中 / 读取失败（保证始终有「返回」可点）
+    private var topBarVisible: Bool {
+        activePanel == nil && (menuVisible || isLoading || errorMessage != nil)
+    }
+
+    /// 点中央（或菜单 / 面板打开时点任意处）：面板打开先收面板，否则切换菜单
+    @MainActor
+    private func handleMenuTap() {
+        if activePanel != nil {
+            activePanel = nil
+            return
+        }
+        menuVisible.toggle()
+    }
+
+    /// 滚动模式点按：菜单 / 面板打开时点任意处收起；否则只有中央区域呼出菜单
+    @MainActor
+    private func handleScrollTap(at location: CGPoint, in size: CGSize) {
+        guard settings.pageMode == .scroll else { return }
+        if menuVisible || activePanel != nil {
+            handleMenuTap()
+            return
+        }
+        if abs(location.x - size.width / 2) < size.width / 6 &&
+            abs(location.y - size.height / 2) < size.height / 3 {
+            menuVisible = true
+        }
+    }
+
+    @MainActor
+    private func openPanel(_ kind: ReaderSettingsPanel.Kind) {
+        menuVisible = false
+        activePanel = kind
+    }
+
+    /// 菜单跟随阅读主题的明暗（夜间用深色材质）
+    private var chromeScheme: ColorScheme { settings.isNight ? .dark : .light }
+
+    // MARK: 顶栏
+
+    @ViewBuilder
+    private var topChrome: some View {
+        if topBarVisible {
+            ReaderTopBar(
+                title: book.displayTitle,
+                subtitle: topSubtitle,
+                onBack: { dismiss() },   // 阅读位置由 .onDisappear 统一保存
+                onTitleTap: isLoading ? nil : { showBookDetail = true }
+            ) {
+                topTrailing
+            }
+            .environment(\.colorScheme, chromeScheme)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    private var topSubtitle: String? {
+        if isLoading { return nil }
+        if let title = currentChapter?.title, !title.isEmpty { return title }
+        return book.supportsRuleReading ? book.originName : nil
+    }
+
+    @ViewBuilder
+    private var topTrailing: some View {
+        if canSwitchSource {
+            ReaderTopIcon(systemImage: "arrow.triangle.2.circlepath", label: "换源") {
+                showSourceSwitch = true
+            }
+        }
+        Menu {
+            moreMenuContent
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.body.weight(.medium))
+                .frame(width: 44, height: 44)
+        }
+        .accessibilityLabel("更多")
+    }
+
+    /// 顶栏 ⋯：刷新本章 / 下载 / 切回原书源 / 替换净化开关 / 打开原网页
+    @ViewBuilder
+    private var moreMenuContent: some View {
+        if book.supportsRuleReading {
+            Button {
+                refreshCurrentChapter()
+            } label: {
+                Label("刷新本章", systemImage: "arrow.clockwise")
+            }
+            .disabled(currentChapter?.url?.isEmpty != false || isLoading)
+        }
+        Button {
+            menuVisible = false
+            showDownload = true
+        } label: {
+            Label("下载 / 缓存", systemImage: "square.and.arrow.down")
+        }
+        .disabled(chapters.isEmpty)
+        if let rec = book.sourceSwitch, rec.sourceId?.isEmpty == false {
+            Button {
+                revertSourceSwitch()
+            } label: {
+                Label("切回原书源「\(rec.originName ?? "上一个书源")」", systemImage: "arrow.uturn.backward")
+            }
+        }
+        Toggle(isOn: $replaceStore.isGloballyEnabled) {
+            Label("替换净化", systemImage: "wand.and.stars")
+        }
+        if let page = originalWebPage {
+            Button {
+                webPage = page
+            } label: {
+                Label("打开原网页", systemImage: "safari")
+            }
+        }
+    }
+
+    /// 原网页：当前章地址（去掉 legado `,{选项}`），没有则书籍详情页地址；本地书没有
+    private var originalWebPage: ReaderWebPage? {
+        if let raw = currentChapter?.url, let url = Self.webURL(from: raw) {
+            return ReaderWebPage(title: currentChapter?.title ?? book.displayTitle, url: url)
+        }
+        if let raw = book.bookUrl, let url = Self.webURL(from: raw) {
+            return ReaderWebPage(title: book.displayTitle, url: url)
+        }
+        return nil
+    }
+
+    static func webURL(from raw: String) -> URL? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let options = text.range(of: ",{") { text = String(text[..<options.lowerBound]) }
+        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+        return url
+    }
+
+    /// 刷新本章：丢掉本章内存正文与磁盘缓存，重新从书源抓取
+    @MainActor
+    private func refreshCurrentChapter() {
+        let index = currentIndex
+        guard chapters.indices.contains(index), let url = chapters[index].url, !url.isEmpty else { return }
+        menuVisible = false
+        ChapterCache.shared.remove(book: book, index: index)
+        chapters[index].text = nil
+        chapterTexts[index] = nil
+        chapterErrors[index] = nil
+        paginator.invalidate()
+        if settings.pageMode == .page {
+            restorePageOffset = lastPageOffset
+            Task { @MainActor in
+                _ = await ensureChapterText(index)
+                reflowAfterTextChange()
+            }
+        } else {
+            retrySegment(index)
+        }
+    }
+
+    // MARK: 底部（设置面板 / 听书悬浮条 / 菜单底栏）
+
+    /// 底部 inset：设置面板（实时预览）或听书悬浮条。悬浮条在菜单打开时只隐去不撤位，
+    /// 避免每次呼出菜单都改变正文尺寸（分页模式会重排）。
+    @ViewBuilder
+    private var bottomInset: some View {
+        if let panel = activePanel {
+            ReaderSettingsPanel(settings: settings, kind: panel, onClose: { activePanel = nil })
+                .id(panel)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+        } else if listeningHere, !isLoading, errorMessage == nil {
+            listeningFloatingRow
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+                .opacity(menuVisible ? 0 : 1)
+                .allowsHitTesting(!menuVisible)
+        }
+    }
+
+    @ViewBuilder
+    private var bottomChrome: some View {
+        if menuVisible, activePanel == nil, !isLoading, errorMessage == nil {
+            VStack(spacing: 8) {
+                HStack {
+                    Spacer()
+                    ReaderFloatingChip(title: settings.isNight ? "日间" : "夜间",
+                                       systemImage: settings.isNight ? "sun.max" : "moon") {
+                        settings.isNight.toggle()
+                        settings.save()
+                    }
+                }
+                .padding(.horizontal, 12)
+                readerBottomBar
+            }
+            .environment(\.colorScheme, chromeScheme)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private var readerBottomBar: some View {
+        ReaderBottomBar(
+            header: { bottomBarListeningHeader },
+            slider: chapterSlider
+        ) {
+            bottomButtons
+        }
+    }
+
+    private var chapterSlider: ReaderChapterSlider? {
+        guard !chapters.isEmpty else { return nil }
+        return ReaderChapterSlider(
+            index: currentIndex,
+            count: chapters.count,
+            titleFor: { chapters[safe: $0]?.title ?? "" },
+            onPrevious: { userJump(to: currentIndex - 1) },
+            onNext: { userJump(to: currentIndex + 1) },
+            onCommit: { userJump(to: $0) }
+        )
+    }
+
+    /// 菜单打开且正在听这本书：完整播放控件并入底栏顶部（自由浏览时上方再加两个跟读按钮）
+    @ViewBuilder
+    private var bottomBarListeningHeader: some View {
+        if listeningHere {
+            VStack(spacing: 8) {
+                if !follow.isFollowing {
+                    listeningBrowseButtons
+                }
+                SpeechPlayerBar(tts: tts, foreground: settings.effectiveForeground, embedded: true)
+                Divider()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var bottomButtons: some View {
+        ReaderBarButton(title: "目录", systemImage: "list.bullet") {
+            menuVisible = false
+            showChapterList = true
+        }
+        .disabled(chapters.isEmpty)
+        if comicPages.isEmpty {
+            // 点按开始 / 停止朗读；长按 → 语速 / 音色 / 定时（legado：长按朗读进朗读设置）
+            ReaderBarButton(title: "朗读", systemImage: "headphones", isOn: listeningHere) {
+                startListening()
+            }
+            .disabled(chapters.isEmpty)
+            .contextMenu {
+                SpeechOptionsMenuContent(tts: tts)
+            }
+            ReaderBarButton(title: "界面", systemImage: "textformat.size") {
+                openPanel(.appearance)
+            }
+        }
+        ReaderBarButton(title: "设置", systemImage: "gearshape") {
+            openPanel(.behaviour)
+        }
+    }
+
+    /// 菜单收起时的单行听书条：跟读时 = 章名 + 段落进度（点 → 呼出菜单看完整控件）；
+    /// 自由浏览时 = 「回到朗读处」「从此处续播」。右侧恒为 播放/暂停 + 停止。
+    private var listeningFloatingRow: some View {
+        HStack(spacing: 8) {
+            if follow.isFollowing {
+                Button {
+                    menuVisible = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "headphones")
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(tts.chapterTitle(tts.chapterIndex))
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Text(listeningStatusText)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("打开听书控件")
+            } else {
+                let direction = ListeningFollowTracker.direction(
+                    viewChapter: currentIndex, viewOffset: lastPageOffset,
+                    spokenChapter: tts.chapterIndex, spokenOffset: spokenPageOffset())
+                Button {
+                    snapBackToSpeech()
+                } label: {
+                    Label("回到朗读处", systemImage: direction == .behind ? "arrow.up.circle" : "arrow.down.circle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button {
+                    resumeListeningHere()
+                } label: {
+                    Label("从此处续播", systemImage: "play.circle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Spacer(minLength: 0)
+            }
+            Button {
+                tts.togglePlayPause()
+            } label: {
+                Image(systemName: tts.isPlaying ? "pause.fill" : "play.fill")
+                    .frame(width: 36, height: 36)
+            }
+            .accessibilityLabel(tts.isPlaying ? "暂停" : "播放")
+            Button {
+                listening.stop()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.footnote.weight(.semibold))
+                    .frame(width: 30, height: 36)
+            }
+            .accessibilityLabel("停止听书")
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(settings.effectiveForeground)
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .environment(\.colorScheme, chromeScheme)
+    }
+
+    private var listeningStatusText: String {
+        if let failure = tts.loadFailure { return failure }
+        if tts.isLoading { return "正在加载章节…" }
+        guard !tts.paragraphs.isEmpty else { return tts.isPlaying ? "朗读中" : "已暂停" }
+        return "\(tts.isPlaying ? "朗读中" : "已暂停") · \(tts.paragraphIndex + 1)/\(tts.paragraphs.count)"
+    }
+
+    // MARK: 音量键翻页
+
+    /// 只在左右翻页、开关打开、正文页、本书没在朗读时接管音量键
+    private var volumePagerWanted: Bool {
+        settings.volumeKeyPaging && settings.pageMode == .page && countedVisible
+            && !listeningHere && !isLoading && errorMessage == nil && comicPages.isEmpty
+    }
+
+    @MainActor
+    private func updateVolumePager() {
+        if volumePagerWanted {
+            volumePager.onTurn = { forward in
+                turnForward = forward
+                turnToken += 1
+            }
+            volumePager.start()
+        } else {
+            volumePager.stop()
+        }
+    }
+}
+
+/// 「打开原网页」目标
+struct ReaderWebPage: Identifiable {
+    let id = UUID()
+    let title: String
+    let url: URL
 }
 
 // MARK: - 预览

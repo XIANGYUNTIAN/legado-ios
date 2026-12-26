@@ -126,6 +126,8 @@ struct ComicPagesView: View {
     let title: String
     /// 章节页地址：书源没写 Referer 时用它做防盗链来源，不能用图片自己的域名。
     let referer: String?
+    /// 点页面：呼出 / 收起阅读菜单（与文本阅读器一致）
+    var onTap: (() -> Void)? = nil
 
     var body: some View {
         ScrollView {
@@ -135,6 +137,8 @@ struct ComicPagesView: View {
                                    headers: headers,
                                    referer: referer,
                                    index: idx)
+                        .contentShape(Rectangle())
+                        .onTapGesture { onTap?() }
                 }
             }
         }

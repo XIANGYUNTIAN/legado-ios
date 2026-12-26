@@ -50,9 +50,14 @@ struct PagedReaderView: UIViewControllerRepresentable {
     /// 用户手动翻页完成（手势翻页，不含跟读 / 外部跳章的程序翻页）：(chapterIndex, 页文本坐标范围)。
     /// 听书时据此判定「继续跟读」还是「自由浏览」。
     var onUserPageTurn: @MainActor (Int, NSRange) -> Void = { _, _ in }
-    /// 沉浸模式「单击中央」回调。页面模式下用原生 UITapGestureRecognizer 触发，
-    /// 避免被 UIPageViewController 的 pan/卷页手势吞掉（SwiftUI SpatialTapGesture 的失效根因）。
-    var onImmersiveTap: () -> Void = {}
+    /// 「单击中央」（或菜单打开时点任意处）：呼出 / 收起阅读菜单。页面模式下用原生
+    /// UITapGestureRecognizer 触发，避免被 UIPageViewController 的 pan/卷页手势吞掉。
+    var onCenterTap: () -> Void = {}
+    /// 阅读菜单是否打开：打开时点任意处只收起菜单，不翻页
+    var menuVisible: Bool = false
+    /// 程序翻页（音量键）：令牌变化时按 turnForward 翻一页，行为等同用户手势翻页
+    var turnToken: Int = 0
+    var turnForward: Bool = true
 
     /// 页内容边距（与 ChapterPaginator 分页 pageSize 的扣除量一致）
     static let pageInsets = UIEdgeInsets(top: 12, left: 20, bottom: 40, right: 20)
@@ -131,11 +136,17 @@ struct PagedReaderView: UIViewControllerRepresentable {
         context.coordinator.configure(pageSize: contentSize(of: vc.view.bounds))
         // 沉浸「单击中央」：原生 tap 手势，允许与 UIPageViewController 的翻页手势并存识别，
         // 且仅命中中央区域（水平 ±1/6、垂直 ±1/3）时回调——不吞边缘点按（保留翻页点按）。
-        let immersiveTap = UITapGestureRecognizer(
-            target: context.coordinator, action: #selector(Coordinator.handleImmersiveTap(_:)))
-        immersiveTap.cancelsTouchesInView = false
-        immersiveTap.delegate = context.coordinator
-        vc.view.addGestureRecognizer(immersiveTap)
+        // 仿真卷页自带的「点两侧翻页」点按手势关掉，统一由下面的点按手势按「点击翻页」设置处理，
+        // 否则会与设置叠加（翻两页）或在设置为「关闭」时仍翻页。
+        for recognizer in vc.gestureRecognizers where recognizer is UITapGestureRecognizer {
+            recognizer.isEnabled = false
+        }
+        let readerTap = UITapGestureRecognizer(
+            target: context.coordinator, action: #selector(Coordinator.handleReaderTap(_:)))
+        readerTap.cancelsTouchesInView = false
+        readerTap.delegate = context.coordinator
+        vc.view.addGestureRecognizer(readerTap)
+        context.coordinator.lastTurnToken = turnToken
         // 初始定位：章 + 页（由字符 offset 决定页下标）
         let (chapter, page) = context.coordinator.initialTarget(
             selection: selection, offset: initialPageOffset)
@@ -149,7 +160,7 @@ struct PagedReaderView: UIViewControllerRepresentable {
 
     func updateUIViewController(_ vc: UIPageViewController, context: Context) {
         context.coordinator.parent = self
-        context.coordinator.onImmersiveTap = onImmersiveTap
+        context.coordinator.onCenterTap = onCenterTap
         vc.view.backgroundColor = UIColor(settings.effectiveBackground)
         vc.isDoubleSided = false
         context.coordinator.attach(pvc: vc)
@@ -174,6 +185,13 @@ struct PagedReaderView: UIViewControllerRepresentable {
             vc.setViewControllers([target], direction: dir,
                                   animated: settings.pageAnimation != .none)
             context.coordinator.trimCacheAroundCurrent()
+        }
+
+        // 音量键翻页：令牌变化翻一页
+        if turnToken != context.coordinator.lastTurnToken {
+            context.coordinator.lastTurnToken = turnToken
+            let forward = turnForward
+            DispatchQueue.main.async { context.coordinator.turnPage(forward: forward) }
         }
 
         // 听书跟页：朗读段落所在页与当前页不同则翻过去（同章内）
@@ -202,6 +220,9 @@ struct PagedReaderView: UIViewControllerRepresentable {
         /// 注：非 private——外层 PagedReaderView.updateUIViewController 会比对它。
         var lastReflowToken = 0
         var lastFollowToken = 0
+        var lastTurnToken = 0
+        /// 程序翻页动画进行中（防连点重入）
+        private var isTurning = false
 
         /// 听书跟页：翻到含 offset 的页，并按正常翻页回调同步外层进度（异步，避免视图更新中改状态）
         func follow(offset: Int, chapter: Int) {
@@ -218,8 +239,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
             let callback = parent.onPageChange
             Task { @MainActor in callback(chapter, page, location) }
         }
-        /// 沉浸「单击中央」回调（由 updateUIViewController 随父视图刷新）
-        var onImmersiveTap: (() -> Void)?
+        /// 「单击中央」回调（由 updateUIViewController 随父视图刷新）
+        var onCenterTap: (() -> Void)?
 
         init(_ parent: PagedReaderView) {
             self.parent = parent
@@ -465,17 +486,54 @@ struct PagedReaderView: UIViewControllerRepresentable {
             relayoutCurrentPage(to: off)
         }
 
-        /// 沉浸「单击中央」：仅在沉浸模式且命中中央区域时回调切换控制层显隐。
-        /// 用原生手势而非 SwiftUI SpatialTapGesture——后者会被 UIPageViewController 的
-        /// pan/卷页手势吞掉，导致中央切换失效（「沉浸式单击中央切换丢失」根因）。
-        @objc func handleImmersiveTap(_ gesture: UITapGestureRecognizer) {
-            guard parent.settings.isImmersive, let view = gesture.view else { return }
+        /// 点按：中央（水平 ±1/6、垂直 ±1/3）→ 呼出 / 收起菜单；菜单打开时点任意处 → 收起菜单；
+        /// 两侧 → 按「点击翻页」设置翻页（左上一页·右下一页 / 两侧都下一页 / 关闭）。
+        /// 用原生手势而非 SwiftUI SpatialTapGesture——后者会被 UIPageViewController 的 pan/卷页手势吞掉。
+        @objc func handleReaderTap(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view else { return }
             let size = view.bounds.size
             let loc = gesture.location(in: view)
-            if abs(loc.x - size.width / 2) < size.width / 6 &&
-               abs(loc.y - size.height / 2) < size.height / 3 {
-                onImmersiveTap?()
+            let isCenter = abs(loc.x - size.width / 2) < size.width / 6 &&
+                abs(loc.y - size.height / 2) < size.height / 3
+            if parent.menuVisible || isCenter {
+                onCenterTap?()
+                return
             }
+            switch parent.settings.tapTurnMode {
+            case .off: return
+            case .allNext: turnPage(forward: true)
+            case .leftRight: turnPage(forward: loc.x >= size.width / 2)
+            }
+        }
+
+        /// 程序翻一页（点击两侧 / 音量键）：取数据源的相邻页，落地后走与手势翻页相同的回调
+        func turnPage(forward: Bool) {
+            guard !isTurning, let pvc, let current = pvc.viewControllers?.first else { return }
+            let target = forward
+                ? pageViewController(pvc, viewControllerAfter: current)
+                : pageViewController(pvc, viewControllerBefore: current)
+            guard let target, let (c, p) = identity(of: target) else { return }
+            let animated = parent.settings.pageAnimation != .none
+            isTurning = animated
+            pvc.setViewControllers([target], direction: forward ? .forward : .reverse,
+                                   animated: animated) { [weak self] _ in
+                self?.isTurning = false
+            }
+            landed(chapter: c, page: p)
+        }
+
+        /// 翻页落地：同步当前页、进度回调、用户翻页回调（听书跟读 / 自由浏览判定）、裁剪缓存
+        private func landed(chapter c: Int, page p: Int) {
+            currentChapter = c
+            currentPage = p
+            let ranges = parent.paginator.pages(chapterIndex: c, text: parent.pageText(c))
+            let offset = ranges.indices.contains(p) ? ranges[p].location : 0
+            parent.selection = c
+            parent.onPageChange(c, p, offset)
+            if ranges.indices.contains(p) {
+                parent.onUserPageTurn(c, ranges[p])
+            }
+            trimCache(around: c)
         }
 
         /// 与 UIPageViewController 的翻页手势并存：不吞掉滑动 / 卷页识别。
@@ -529,17 +587,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
             guard completed,
                   let current = pageViewController.viewControllers?.first,
                   let (c, p) = identity(of: current) else { return }
-            currentChapter = c
-            currentPage = p
-            let ranges = parent.paginator.pages(chapterIndex: c, text: parent.pageText(c))
-            let offset = ranges.indices.contains(p) ? ranges[p].location : 0
-            parent.selection = c
-            parent.onPageChange(c, p, offset)
             // didFinishAnimating 只在手势翻页完成时回调（setViewControllers 不触发）→ 即用户翻页
-            if ranges.indices.contains(p) {
-                parent.onUserPageTurn(c, ranges[p])
-            }
-            trimCache(around: c)
+            landed(chapter: c, page: p)
         }
 
         /// 页身份直接存在页控制器上（O(1)；旧实现线性反查整个缓存）

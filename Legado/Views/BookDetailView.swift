@@ -23,7 +23,11 @@ struct BookDetailView: View {
     @State private var showRemoveConfirm = false
     @Environment(\.dismiss) private var dismiss
 
-    init(book: Book, intro: String? = nil) {
+    /// 从阅读器顶栏打开（sheet）：只看信息，不放换源 / 开始阅读 / 移出书架（这些都在阅读器里），右上「完成」关闭
+    private let fromReader: Bool
+
+    init(book: Book, intro: String? = nil, fromReader: Bool = false) {
+        self.fromReader = fromReader
         _draft = State(initialValue: book)
         let trimmed = intro?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.intro = trimmed.isEmpty ? nil : trimmed
@@ -92,6 +96,8 @@ struct BookDetailView: View {
                 }
                 if book.supportsRuleReading {
                     LabeledContent("当前书源", value: book.originName ?? "未知")
+                }
+                if book.supportsRuleReading, !fromReader {
                     Button {
                         showSourceSwitch = true
                     } label: {
@@ -143,7 +149,7 @@ struct BookDetailView: View {
                 }
             }
 
-            if isOnShelf {
+            if isOnShelf, !fromReader {
                 Section {
                     Button(role: .destructive) {
                         showRemoveConfirm = true
@@ -155,7 +161,16 @@ struct BookDetailView: View {
         }
         .navigationTitle(book.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) { bottomBar }
+        .safeAreaInset(edge: .bottom) {
+            if !fromReader { bottomBar }
+        }
+        .toolbar {
+            if fromReader {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
         .sheet(isPresented: $showSourceSwitch) {
             SourceSwitchView(book: current) { prepared in
                 // 在架：落盘并刷新；未入架：只更新本页草稿（applySourceSwitch 对不在架的书只返回新 Book）
