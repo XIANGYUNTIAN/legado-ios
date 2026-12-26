@@ -284,6 +284,21 @@ struct BookReaderView: View {
     @State private var tocDegraded = false
     /// 切回原书源后待对齐的进度（切换期间在新书源读到的章节）
     @State private var pendingRealign: ChapterProgressHint? = nil
+    // MARK: Phase 3 阅读扩展：书签 / 全文搜索 / 长按段落
+    /// 目录 sheet 当前分页（目录 / 书签）
+    @State private var tocTab: ReaderTocTab = .toc
+    @State private var showTextSearch = false
+    /// 书内搜索状态（关掉面板再打开仍保留上次关键词与结果）
+    @StateObject private var textSearch = BookTextSearchModel()
+    /// 分页模式长按段落 → 操作菜单
+    @State private var paragraphTarget: ReaderParagraphTarget? = nil
+    /// 滚动模式「跳到某处」的目标段 id 与令牌
+    @State private var scrollJumpTarget: String? = nil
+    @State private var scrollJumpToken = 0
+    /// 轻提示（已添加书签等）
+    @State private var readerToast: String? = nil
+    /// 视频页起播集（视频换源后为按集名对齐到的那一集）
+    @State private var videoStartIndex = 0
 
     /// 连续加载的章节段上限，防止超长阅读会话内存无限增长
     private let maxSegments = 25
@@ -320,7 +335,12 @@ struct BookReaderView: View {
         // isVideoLike 同时覆盖缺失 bookSourceType 的第三方视频站书源。
         if let videoSource = matchedSource(), !videoSource.isComicLike,
            forceVideoPlayback || videoSource.isVideoLike {
-            return AnyView(VideoReaderView(book: book, source: videoSource))
+            return AnyView(
+                VideoReaderView(book: book, source: videoSource, startIndex: videoStartIndex,
+                                onSourceSwitched: { prepared in adoptVideoSourceSwitch(prepared) })
+                    // 换源后书源 / 详情页地址变了：以新身份重建视频页（重新拉目录、从对齐的集起播）
+                    .id("\(book.sourceId ?? "")|\(book.bookUrl ?? "")")
+            )
         }
         return AnyView(bodyContent)
     }
@@ -341,7 +361,8 @@ struct BookReaderView: View {
         let layered = chromeLayers(mainContent)
         let presented = presentations(layered)
         let observed = lifecycleHandlers(presented)
-        return changeHandlers(observed)
+        let extras = extrasLayer(observed)
+        return changeHandlers(extras)
     }
 
     @ViewBuilder
@@ -565,7 +586,9 @@ struct BookReaderView: View {
                 menuVisible: menuVisible || activePanel != nil,
                 // 音量键翻页
                 turnToken: turnToken,
-                turnForward: turnForward
+                turnForward: turnForward,
+                // 长按正文 → 从这里朗读 / 加书签 / 复制
+                onLongPress: { chapterIdx, pageOffset in handlePageLongPress(chapterIdx, pageOffset) }
             )
             // UIPageViewController 的 transitionStyle 仅在 init 时生效：
             // 排版设置变化（reflowToken）或动画切换（pageAnimation）时以 .id 强制重建。
@@ -622,13 +645,9 @@ struct BookReaderView: View {
                                 // 听书中：按段渲染，高亮正在朗读的段落，便于自动滚动跟读
                                 ttsParagraphsView
                             } else {
-                                Text(segment.text?.isEmpty == false ? segment.text! : "（本章无内容）")
-                                    .font(settings.textFont)
-                                    .tracking(CGFloat(settings.letterSpacing))
-                                    .lineSpacing(settings.lineSpacing)
-                                    .multilineTextAlignment(.leading)
-                                    .foregroundStyle(settings.effectiveForeground)
-                                    .textSelection(.enabled)
+                                // 逐段渲染：长按段落 → 从这里朗读 / 加书签 / 复制（Phase 3）
+                                segmentParagraphs(segment.text?.isEmpty == false ? segment.text! : "（本章无内容）",
+                                                  chapterIndex: chapterIndex)
                             }
                             // 本章末尾锚点：上一章前插后用于保持视口
                             Color.clear
@@ -729,6 +748,8 @@ struct BookReaderView: View {
             .onChange(of: scrollToTopTrigger) { _, _ in
                 withAnimation { proxy.scrollTo("topAnchor", anchor: .top) }
             }
+            // 书签 / 搜索结果跳转：滚到目标段
+            .modifier(ReaderScrollJumpModifier(token: scrollJumpToken, target: scrollJumpTarget, proxy: proxy))
             // iOS 18 主触发：onScrollGeometryChange（滚动与内容增长都会触发）。
             // iOS 17 由上方 onPreferenceChange 兜底。
             .modifier(ScrollGeometryTriggerModifier(
@@ -814,6 +835,8 @@ struct BookReaderView: View {
                             RoundedRectangle(cornerRadius: 6)
                                 .fill(Color.accentColor.opacity(index == tts.paragraphIndex ? 0.18 : 0))
                         )
+                        .contentShape(Rectangle())
+                        .contextMenu { ttsParagraphMenu(index: index, text: paragraph) }
                         .id("tts-p-\(index)")
                 }
             }
@@ -1009,43 +1032,68 @@ struct BookReaderView: View {
 
     private var chapterListSheet: some View {
         NavigationStack {
-            ScrollViewReader { proxy in
-                List(chapterListOrder, id: \.self) { index in
-                    let chapter = chapters[index]
-                    Button {
-                        userJump(to: index)
+            Group {
+                if tocTab == .toc {
+                    tocList
+                } else {
+                    BookmarkListView(bookId: book.id, chapterTitles: chapters.map(\.title)) { mark in
                         showChapterList = false
-                    } label: {
-                        HStack {
-                            Text(chapter.title)
-                                .foregroundStyle(currentIndex == index ? settings.effectiveForeground : .primary)
-                            Spacer()
-                            if currentIndex == index {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.tint)
-                            }
+                        jumpToBookmark(mark)
+                    }
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { tocToolbar }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var tocToolbar: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Picker("目录 / 书签", selection: $tocTab) {
+                Text("目录 \(chapters.count)").tag(ReaderTocTab.toc)
+                Text("书签").tag(ReaderTocTab.bookmarks)
+            }
+            .pickerStyle(.segmented)
+            .fixedSize()
+        }
+        ToolbarItem(placement: .navigationBarLeading) {
+            if tocTab == .toc {
+                Button {
+                    chapterListReversed.toggle()
+                } label: {
+                    Label(chapterListReversed ? "正序" : "倒序", systemImage: "arrow.up.arrow.down")
+                }
+            }
+        }
+        ToolbarItem(placement: .navigationBarTrailing) {
+            Button("完成") { showChapterList = false }
+        }
+    }
+
+    private var tocList: some View {
+        ScrollViewReader { proxy in
+            List(chapterListOrder, id: \.self) { index in
+                let chapter = chapters[index]
+                Button {
+                    userJump(to: index)
+                    showChapterList = false
+                } label: {
+                    HStack {
+                        Text(chapter.title)
+                            .foregroundStyle(currentIndex == index ? settings.effectiveForeground : .primary)
+                        Spacer()
+                        if currentIndex == index {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(.tint)
                         }
                     }
-                    .id(index)
                 }
-                // 打开即定位到当前章（居中）；倒序切换后重新定位
-                .onAppear { scrollChapterList(proxy) }
-                .onChange(of: chapterListReversed) { _, _ in scrollChapterList(proxy) }
+                .id(index)
             }
-            .navigationTitle("目录（\(chapters.count)章）")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button {
-                        chapterListReversed.toggle()
-                    } label: {
-                        Label(chapterListReversed ? "正序" : "倒序", systemImage: "arrow.up.arrow.down")
-                    }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { showChapterList = false }
-                }
-            }
+            // 打开即定位到当前章（居中）；倒序切换后重新定位
+            .onAppear { scrollChapterList(proxy) }
+            .onChange(of: chapterListReversed) { _, _ in scrollChapterList(proxy) }
         }
     }
 
@@ -2268,6 +2316,19 @@ extension BookReaderView {
     /// 顶栏 ⋯：刷新本章 / 下载 / 切回原书源 / 替换净化开关 / 打开原网页
     @ViewBuilder
     private var moreMenuContent: some View {
+        Button {
+            addBookmarkHere()
+        } label: {
+            Label("添加书签", systemImage: "bookmark")
+        }
+        .disabled(chapters.isEmpty || isLoading || !comicPages.isEmpty)
+        Button {
+            menuVisible = false
+            showTextSearch = true
+        } label: {
+            Label("搜索全文", systemImage: "text.magnifyingglass")
+        }
+        .disabled(chapters.isEmpty || isLoading || !comicPages.isEmpty)
         if book.supportsRuleReading {
             Button {
                 refreshCurrentChapter()
@@ -2538,6 +2599,241 @@ extension BookReaderView {
             volumePager.start()
         } else {
             volumePager.stop()
+        }
+    }
+}
+
+// MARK: - Phase 3 阅读扩展：书签 / 书内全文搜索 / 长按段落朗读
+
+extension BookReaderView {
+    /// 弹出层与提示：全文搜索 sheet、分页模式长按段落菜单、轻提示。
+    /// 单独一段泛型函数，不往 presentations / chromeLayers 里加修饰符（类型检查上限）。
+    func extrasLayer<V: View>(_ content: V) -> some View {
+        content
+            .sheet(isPresented: $showTextSearch) { textSearchSheet }
+            .confirmationDialog("段落", isPresented: paragraphDialogShown,
+                                titleVisibility: .hidden, presenting: paragraphTarget) { target in
+                paragraphDialogButtons(target)
+            }
+            .overlay(alignment: .bottom) { toastView }
+    }
+
+    private var paragraphDialogShown: Binding<Bool> {
+        Binding(get: { paragraphTarget != nil }, set: { if !$0 { paragraphTarget = nil } })
+    }
+
+    @ViewBuilder
+    private func paragraphDialogButtons(_ target: ReaderParagraphTarget) -> some View {
+        Button("从这里朗读") { handleParagraphAction(.listen, chapter: target.chapter, offset: target.bodyOffset, text: target.text) }
+        Button("在此添加书签") { handleParagraphAction(.bookmark, chapter: target.chapter, offset: target.bodyOffset, text: target.text) }
+        Button("复制本段") { handleParagraphAction(.copy, chapter: target.chapter, offset: target.bodyOffset, text: target.text) }
+        Button("取消", role: .cancel) {}
+    }
+
+    @ViewBuilder
+    private var toastView: some View {
+        if let text = readerToast {
+            ReaderToast(text: text)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var textSearchSheet: some View {
+        BookTextSearchView(
+            model: textSearch,
+            chapterTitles: chapters.map(\.title),
+            canFetch: book.supportsRuleReading,
+            textFor: { index, fetch in await searchableText(index, fetch: fetch) },
+            onJump: { hit in jumpToPosition(chapter: hit.chapter, bodyOffset: hit.offset) }
+        )
+    }
+
+    // MARK: 正文（滚动模式逐段）
+
+    func segmentParagraphs(_ text: String, chapterIndex: Int) -> some View {
+        ReaderParagraphsText(
+            chapter: chapterIndex,
+            text: text,
+            font: settings.textFont,
+            tracking: CGFloat(settings.letterSpacing),
+            lineSpacing: settings.lineSpacing,
+            color: settings.effectiveForeground,
+            onAction: { action, offset, line in
+                handleParagraphAction(action, chapter: chapterIndex, offset: offset, text: line)
+            }
+        )
+        .equatable()
+    }
+
+    /// 听书中（滚动模式逐段高亮）的段落长按菜单
+    @ViewBuilder
+    func ttsParagraphMenu(index: Int, text: String) -> some View {
+        let chapter = tts.chapterIndex
+        let offset = tts.paragraphOffsets[safe: index] ?? 0
+        Button { handleParagraphAction(.listen, chapter: chapter, offset: offset, text: text) } label: {
+            Label("从这里朗读", systemImage: "headphones")
+        }
+        Button { handleParagraphAction(.bookmark, chapter: chapter, offset: offset, text: text) } label: {
+            Label("在此添加书签", systemImage: "bookmark")
+        }
+        Button { handleParagraphAction(.copy, chapter: chapter, offset: offset, text: text) } label: {
+            Label("复制本段", systemImage: "doc.on.doc")
+        }
+    }
+
+    // MARK: 长按段落
+
+    /// 分页模式长按：页文本偏移 → 正文偏移 → 所在段落，弹操作菜单
+    @MainActor
+    func handlePageLongPress(_ chapterIdx: Int, _ pageOffset: Int) {
+        guard chapters.indices.contains(chapterIdx), activePanel == nil, !menuVisible else { return }
+        let text = displayedText(chapterIdx)
+        guard !text.isEmpty else { return }
+        let body = max(0, pageOffset - ttsHeaderLength(chapterIdx))
+        let start = BookTextSearch.paragraphStart(in: text, at: body)
+        let paragraph = BookTextSearch.lines(text).first(where: { $0.offset == start })?.text ?? ""
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        paragraphTarget = ReaderParagraphTarget(chapter: chapterIdx, bodyOffset: start, text: paragraph)
+    }
+
+    @MainActor
+    func handleParagraphAction(_ action: ReaderParagraphAction, chapter: Int, offset: Int, text: String) {
+        paragraphTarget = nil
+        switch action {
+        case .listen:
+            // 与「从此处续播」同一路径：同一本书不打断定时停止，跟读状态重置为跟读
+            beginListening(chapter: chapter, bodyOffset: offset)
+        case .bookmark:
+            addBookmark(chapter: chapter, bodyOffset: offset)
+        case .copy:
+            UIPasteboard.general.string = text
+            showToast("已复制本段")
+        }
+    }
+
+    // MARK: 书签
+
+    /// 顶栏 ⋯「添加书签」：当前页（分页）/ 当前阅读位置（滚动，按滚动比例估算）
+    @MainActor
+    func addBookmarkHere() {
+        menuVisible = false
+        if settings.pageMode == .scroll { updateScrollProgress() }
+        addBookmark(chapter: currentIndex, bodyOffset: visibleBodyOffset())
+    }
+
+    @MainActor
+    func addBookmark(chapter: Int, bodyOffset: Int) {
+        guard let ch = chapters[safe: chapter] else { return }
+        let text = displayedText(chapter)
+        let excerpt = text.isEmpty ? "" : BookTextSearch.excerpt(of: text, at: bodyOffset)
+        BookmarkStore.shared.add(bookId: book.id, chapterIndex: chapter, chapterTitle: ch.title,
+                                 offset: bodyOffset, excerpt: excerpt)
+        showToast("已添加书签")
+    }
+
+    @MainActor
+    func jumpToBookmark(_ mark: Bookmark) {
+        guard let chapter = BookmarkStore.resolveChapter(mark, titles: chapters.map(\.title)) else { return }
+        // 章名对不上（换源 / 目录变化后退回了下标）时偏移不可信，落到章首
+        let sameChapter = chapters[safe: chapter]?.title == mark.chapterTitle
+        jumpToPosition(chapter: chapter, bodyOffset: sameChapter ? mark.offset : 0)
+    }
+
+    // MARK: 跳转到章内位置
+
+    /// 跳到某章正文偏移处（书签 / 搜索结果）。分页：重建翻页器定位到含该偏移的页；滚动：滚到所在段。
+    @MainActor
+    func jumpToPosition(chapter: Int, bodyOffset: Int) {
+        guard chapters.indices.contains(chapter) else { return }
+        menuVisible = false
+        if listeningHere {
+            follow.userJumped(toChapter: chapter, spokenChapter: tts.chapterIndex)
+            browsePage = nil
+        }
+        let pageOffset = ttsHeaderLength(chapter) + max(0, bodyOffset)
+        if settings.pageMode == .page {
+            Task { @MainActor in
+                _ = await ensureChapterText(chapter)
+                currentIndex = chapter
+                lastPageOffset = pageOffset
+                restorePageOffset = pageOffset
+                recordProgress(chapter)
+                PagePositionStore.shared.save(bookId: book.id, chapter: chapter, offset: pageOffset)
+                // .id 变化 → 全新翻页器，以 initialPageOffset 定位（与排版设置变化同一路径）
+                reflowToken += 1
+            }
+        } else {
+            switchTo(index: chapter)
+            Task { @MainActor in
+                // 等切章后的回顶与正文渲染（网络章先取正文）
+                _ = await ensureChapterText(chapter)
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                scrollJumpTarget = scrollAnchor(chapter: chapter, bodyOffset: bodyOffset)
+                scrollJumpToken += 1
+            }
+        }
+    }
+
+    /// 滚动模式定位 id：听书逐段渲染的章用 tts 段 id，否则用逐段正文的段起点 id
+    private func scrollAnchor(chapter: Int, bodyOffset: Int) -> String {
+        if listeningHere, tts.chapterIndex == chapter, !tts.paragraphs.isEmpty {
+            var hit = 0
+            for (i, start) in tts.paragraphOffsets.enumerated() where start <= bodyOffset {
+                if !(tts.titleInjected && i == 0) { hit = i }
+            }
+            return "tts-p-\(hit)"
+        }
+        let start = BookTextSearch.paragraphStart(in: displayedText(chapter), at: bodyOffset)
+        return ReaderParagraphsText.anchorID(chapter: chapter, offset: start)
+    }
+
+    // MARK: 搜索取文
+
+    /// 某章当前显示用正文（已应用替换规则）；未加载返回空串
+    private func displayedText(_ index: Int) -> String {
+        if let t = chapterTexts[index], !t.isEmpty { return t }
+        if let t = chapters[safe: index]?.text, !t.isEmpty { return t }
+        return ""
+    }
+
+    /// 全文搜索取文：内存 → 磁盘缓存（按当前替换规则重新生成）→（勾选时）联网抓取。
+    /// 不写阅读器状态，避免搜索几千章时反复刷新正文视图。
+    @MainActor
+    func searchableText(_ index: Int, fetch: Bool) async -> String? {
+        guard let chapter = chapters[safe: index], !chapter.isImagePage else { return nil }
+        let shown = displayedText(index)
+        if !shown.isEmpty { return shown }
+        guard let url = chapter.url, !url.isEmpty, let loader = readerLoader() else { return nil }
+        if let cached = await loader.redisplay(index: index, url: url) { return cached }
+        guard fetch else { return nil }
+        let result = await loader.loadContent(index: index, title: chapter.title, url: url,
+                                              altUrls: chapter.altUrls,
+                                              nextChapterUrl: chapters[safe: index + 1]?.url)
+        if case .text(let text) = result { return text }
+        return nil
+    }
+
+    // MARK: 视频换源
+
+    /// 视频页换源：落盘换源结果，以新书源重建视频页（新书源仍是视频源时继续走 VideoReaderView）
+    @MainActor
+    func adoptVideoSourceSwitch(_ prepared: PreparedSourceSwitch) {
+        let applied = bookStore.applySourceSwitch(prepared)
+        loader = nil
+        forceVideoPlayback = false
+        didLoad = false
+        videoStartIndex = applied.lastChapterIndex
+        book = applied
+    }
+
+    // MARK: 轻提示
+
+    @MainActor
+    func showToast(_ text: String) {
+        withAnimation { readerToast = text }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if readerToast == text { withAnimation { readerToast = nil } }
         }
     }
 }

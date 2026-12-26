@@ -16,6 +16,10 @@ import AVFoundation
 struct VideoReaderView: View {
     let book: Book
     let source: BookSource
+    /// 起播集（换源后按集名对齐到的那一集；默认第一集）
+    var startIndex: Int = 0
+    /// 换源完成（由外层 BookReaderView 落盘并切到新书源）；nil = 不提供换源
+    var onSourceSwitched: ((PreparedSourceSwitch) -> Void)? = nil
 
     @EnvironmentObject private var sourceStore: BookSourceStore
     @EnvironmentObject private var bookStore: BookStore
@@ -39,6 +43,9 @@ struct VideoReaderView: View {
     /// 全屏时顶部「退出全屏 / 选集」浮层（几秒后自动变淡，点画面恢复）
     @State private var fullscreenChromeVisible = true
     @State private var chromeHideTask: Task<Void, Never>?
+    /// 播放倍速（全局记住上次选择）
+    @AppStorage("videoPlaybackRate") private var playbackRate: Double = 1.0
+    @State private var showSourceSwitch = false
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     /// 横屏（iPhone 横屏 verticalSizeClass == .compact）或手动全屏 → 真全屏：
@@ -90,7 +97,14 @@ struct VideoReaderView: View {
         .navigationTitle(chapters[safe: currentIndex]?.title ?? book.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if canSwitchSource {
+                    Button { showSourceSwitch = true } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                    .accessibilityLabel("换源")
+                }
+                speedMenu
                 Button { showChapterList = true } label: {
                     Image(systemName: "list.bullet")
                 }
@@ -105,6 +119,8 @@ struct VideoReaderView: View {
         .persistentSystemOverlays(isFullscreen ? .hidden : .automatic)
         .animation(.easeInOut(duration: 0.2), value: isFullscreen)
         .sheet(isPresented: $showChapterList) { chapterListSheet }
+        .sheet(isPresented: $showSourceSwitch) { sourceSwitchSheet }
+        .onChange(of: playbackRate) { _, _ in applyPlaybackRate() }
         .onChange(of: isFullscreen) { _, full in
             if full { showFullscreenChrome() }
         }
@@ -159,7 +175,7 @@ struct VideoReaderView: View {
         if asset.needsUnsupportedEngine {
             // DASH / FLV 等原生不支持的格式 → libVLC 软解
             if let url = effectiveURL(for: asset) {
-                SoftPlayerView(url: url, headers: asset.headers)
+                SoftPlayerView(url: url, headers: asset.headers, rate: Float(playbackRate))
             } else {
                 ProgressView("正在准备软解播放…")
             }
@@ -187,6 +203,7 @@ struct VideoReaderView: View {
                 .disabled(currentIndex >= chapters.count - 1)
             Button { showChapterList = true } label: { Image(systemName: "list.bullet") }
                 .disabled(chapters.count <= 1)
+            speedMenu
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
@@ -224,6 +241,7 @@ struct VideoReaderView: View {
                 }
                 .disabled(currentIndex >= chapters.count - 1)
                 Spacer()
+                speedMenu
                 Button { enterFullscreen() } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .accessibilityLabel("全屏")
@@ -358,11 +376,13 @@ struct VideoReaderView: View {
                 }
                 return
             }
+            let start = toc.indices.contains(startIndex) ? startIndex : 0
             await MainActor.run {
                 chapters = toc
+                currentIndex = start
                 isLoading = false
             }
-            await loadContent(index: 0)
+            await loadContent(index: start)
         } catch {
             await MainActor.run {
                 errorMessage = "目录加载失败：\(error.localizedDescription)"
@@ -537,6 +557,8 @@ struct VideoReaderView: View {
         if player == nil { player = target }
         let item = makePlayerItem(url: url, headers: a.headers, player: target)
         target.replaceCurrentItem(with: item)
+        // play() 按 defaultRate 起播（iOS 16+）：换集 / 失败重试后倍速保持
+        target.defaultRate = Float(playbackRate)
         player?.play()
     }
 
@@ -603,6 +625,55 @@ struct VideoReaderView: View {
             player?.play()
         }
         return item
+    }
+
+    // MARK: - 倍速 / 换源（Phase 3）
+
+    static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
+
+    static func rateLabel(_ rate: Double) -> String {
+        let text = rate == rate.rounded() ? String(format: "%.1f", rate) : String(format: "%g", rate)
+        return text + "×"
+    }
+
+    /// 倍速菜单（导航栏 / 竖屏控制区 / 全屏浮层共用）
+    private var speedMenu: some View {
+        Menu {
+            Picker("倍速", selection: $playbackRate) {
+                ForEach(Self.playbackRates, id: \.self) { rate in
+                    Text(Self.rateLabel(rate)).tag(rate)
+                }
+            }
+        } label: {
+            Text(Self.rateLabel(playbackRate))
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+        }
+        .accessibilityLabel("播放倍速")
+    }
+
+    /// 倍速变化：记为默认倍速；正在播放时立即生效（暂停中不自动起播）
+    private func applyPlaybackRate() {
+        guard let player else { return }
+        let rate = Float(playbackRate)
+        player.defaultRate = rate
+        if player.rate != 0 { player.rate = rate }
+    }
+
+    private var canSwitchSource: Bool {
+        onSourceSwitched != nil && book.bookUrl?.isEmpty == false
+    }
+
+    /// 换源：以当前集作进度，换源页按集名对齐；成功后交给外层落盘并以新书源重建本页
+    private var sourceSwitchSheet: some View {
+        var snapshot = book
+        snapshot.lastChapterIndex = currentIndex
+        snapshot.lastChapterTitle = chapters[safe: currentIndex]?.title
+        snapshot.totalChapterCount = chapters.count
+        return SourceSwitchView(book: snapshot) { prepared in
+            player?.pause()
+            onSourceSwitched?(prepared)
+        }
+        .environmentObject(sourceStore)
     }
 
     private func previous() {

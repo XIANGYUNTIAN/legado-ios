@@ -41,6 +41,9 @@ jobs:
       - name: Logic tests (search merge / history / source groups)
         run: bash tools/search_merge_harness/run.sh
 
+      - name: Logic tests (in-book full-text search)
+        run: bash tools/book_search_harness/run.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
