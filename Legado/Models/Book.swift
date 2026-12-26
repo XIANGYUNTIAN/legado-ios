@@ -105,6 +105,12 @@ struct Book: Identifiable, Codable, Equatable {
     var autoSwitchOptOut: Bool = false
     /// 当前书源目录的最后一章标题（书架「最新」显示；搜索/发现加入时取列表的最新章，阅读时按目录刷新）
     var latestChapterTitle: String?
+    /// 书架分组（ShelfGroupStore 里的分组 id）；nil = 未分组
+    var groupId: String?
+    /// 下拉检查更新发现的新章节数（> 0 书架显示更新标记；从书架打开阅读后清零）
+    var newChapterCount: Int = 0
+
+    var hasUpdate: Bool { newChapterCount > 0 }
 
     var displayTitle: String { title.isEmpty ? "未命名" : title }
 
@@ -121,6 +127,7 @@ struct Book: Identifiable, Codable, Equatable {
     case lastChapterIndex, lastReadAt
     case lastChapterTitle, totalChapterCount, originalSourceId, sourceSwitch, autoSwitchOptOut
     case latestChapterTitle
+    case groupId, newChapterCount
 }
 
     /// 显式成员初始化器（自定义 init(from:) 后合成成员初始化器被抑制，需手动补回）
@@ -188,5 +195,7 @@ struct Book: Identifiable, Codable, Equatable {
         sourceSwitch = (try? c.decodeIfPresent(SourceSwitchRecord.self, forKey: .sourceSwitch)) ?? nil
         autoSwitchOptOut = (try? c.decodeIfPresent(Bool.self, forKey: .autoSwitchOptOut)) ?? false
         latestChapterTitle = try? c.decodeIfPresent(String.self, forKey: .latestChapterTitle)
+        groupId = try? c.decodeIfPresent(String.self, forKey: .groupId)
+        newChapterCount = (try? c.decodeIfPresent(Int.self, forKey: .newChapterCount)) ?? 0
     }
 }

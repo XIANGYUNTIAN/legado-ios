@@ -5,6 +5,19 @@ import UniformTypeIdentifiers
 struct BookshelfView: View {
     @EnvironmentObject private var bookStore: BookStore
     @EnvironmentObject private var shelfSettings: BookshelfSettings
+    @EnvironmentObject private var sourceStore: BookSourceStore
+    @ObservedObject private var groupStore = ShelfGroupStore.shared
+
+    // 分组 / 筛选 chips（记住上次选择）
+    @AppStorage("bookshelf.filter") private var filterKey: String = "all"
+    @State private var showGroupManager = false
+    /// 「新建分组…」后要放进新分组的书（长按单本 / 多选批量）
+    @State private var pendingGroupBookIDs: [String]? = nil
+    @State private var newGroupName = ""
+
+    // 下拉检查更新
+    @State private var isCheckingUpdates = false
+    @State private var banner: String?
 
     // 阅读器呈现
     @State private var selectedBook: Book? = nil
@@ -47,6 +60,11 @@ struct BookshelfView: View {
         }
         .background(LGDesign.pageBackground)
         .navigationTitle("书架（\(bookStore.books.count)）")
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !bookStore.books.isEmpty && !isSelecting {
+                filterChips
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 if isSelecting {
@@ -61,7 +79,7 @@ struct BookshelfView: View {
                         Button {
                             toggleSelectAll()
                         } label: {
-                            Text(selection.count == bookStore.books.count ? "取消全选" : "全选")
+                            Text(selection.count == visibleBooks.count && !visibleBooks.isEmpty ? "取消全选" : "全选")
                         }
                     } else {
                         // 书架右上只留 🔍 + ⋯（参考小浣熊）；低频动作全部收进 ⋯
@@ -84,6 +102,10 @@ struct BookshelfView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
+                    groupAssignMenu(ids: Array(selection)) {
+                        Text("分组")
+                    }
+                    .disabled(selection.isEmpty)
                     Button {
                         tapExport()
                     } label: {
@@ -138,6 +160,29 @@ struct BookshelfView: View {
         .sheet(isPresented: $showSearch) {
             BookSearchView()
         }
+        .sheet(isPresented: $showGroupManager) {
+            ShelfGroupManageView()
+        }
+        .alert("新建分组", isPresented: Binding(
+            get: { pendingGroupBookIDs != nil },
+            set: { if !$0 { pendingGroupBookIDs = nil } }
+        )) {
+            TextField("分组名", text: $newGroupName)
+            Button("创建") {
+                if let group = groupStore.add(name: newGroupName), let ids = pendingGroupBookIDs {
+                    bookStore.setGroup(group.id, for: ids)
+                    if isSelecting { exitSelecting() }
+                }
+                newGroupName = ""
+                pendingGroupBookIDs = nil
+            }
+            Button("取消", role: .cancel) {
+                newGroupName = ""
+                pendingGroupBookIDs = nil
+            }
+        } message: {
+            Text("创建后把所选书籍放进这个分组")
+        }
         .sheet(item: $switchingBook) { target in
             SourceSwitchView(book: target) { prepared in
                 let applied = bookStore.applySourceSwitch(prepared)
@@ -166,6 +211,25 @@ struct BookshelfView: View {
                     description: Text("右上角 🔍 按书源搜书；⋯ 里可本地导入 / URL 添加书籍")
                 )
                 .allowsHitTesting(false)
+            } else if visibleBooks.isEmpty {
+                ContentUnavailableView(
+                    "「\(filterTitle(currentFilter))」里没有书",
+                    systemImage: "line.3.horizontal.decrease.circle",
+                    description: Text(currentFilter == .updated ? "下拉书架检查网络书更新" : "长按书籍 › 分组，或多选后批量分组")
+                )
+                .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let banner {
+                Text(banner)
+                    .font(.footnote)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .allowsHitTesting(false)
             }
         }
         .alert("提示", isPresented: $showMsg) {
@@ -187,10 +251,15 @@ struct BookshelfView: View {
             }
             BookCoverView(book: book)
             VStack(alignment: .leading, spacing: 3) {
-                Text(book.displayTitle)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(book.displayTitle)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if book.hasUpdate {
+                        updateBadge(book.newChapterCount)
+                    }
+                }
                 Text(book.author)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -240,6 +309,7 @@ struct BookshelfView: View {
     }
 
     private func openReader(_ book: Book, download: Bool = false) {
+        bookStore.markOpened(book.id)
         selectedBook = book
         openDownloadOnLoad = download
         showReader = true
@@ -288,9 +358,20 @@ struct BookshelfView: View {
                 Button {
                     enterSelecting()
                 } label: {
-                    Label("批量管理（导出 / 删除）", systemImage: "checklist")
+                    Label("批量管理（分组 / 导出 / 删除）", systemImage: "checklist")
                 }
                 .disabled(bookStore.books.isEmpty)
+                Button {
+                    showGroupManager = true
+                } label: {
+                    Label("分组管理", systemImage: "folder")
+                }
+                Button {
+                    Task { await refreshUpdates() }
+                } label: {
+                    Label("检查更新", systemImage: "arrow.clockwise")
+                }
+                .disabled(isCheckingUpdates || !bookStore.books.contains(where: { $0.supportsRuleReading }))
             }
         } label: {
             Image(systemName: "ellipsis.circle")
@@ -303,29 +384,32 @@ struct BookshelfView: View {
     private var listShelf: some View {
         List {
             Section {
-                ForEach(bookStore.books) { book in
+                ForEach(visibleBooks) { book in
                     bookRow(book)
                 }
                 .onDelete { offsets in
-                    bookStore.delete(at: offsets)
+                    let shown = visibleBooks
+                    bookStore.delete(ids: offsets.compactMap { shown.indices.contains($0) ? shown[$0].id : nil })
                 }
             }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .refreshable { await refreshUpdates() }
     }
 
     private var gridShelf: some View {
         ScrollView {
             VStack(spacing: LGDesign.Spacing.md) {
                 LazyVGrid(columns: gridColumns, spacing: LGDesign.Spacing.md) {
-                    ForEach(bookStore.books) { book in
+                    ForEach(visibleBooks) { book in
                         gridCell(book)
                     }
                 }
             }
             .padding(LGDesign.Spacing.lg)
         }
+        .refreshable { await refreshUpdates() }
     }
 
     private var gridColumns: [GridItem] {
@@ -346,6 +430,12 @@ struct BookshelfView: View {
                     .font(.title3)
             }
             BookCoverView(book: book, size: gridCoverSize(columns: shelfSettings.gridColumns))
+                .overlay(alignment: .topTrailing) {
+                    if book.hasUpdate {
+                        updateBadge(book.newChapterCount)
+                            .offset(x: 6, y: -6)
+                    }
+                }
             Text(book.displayTitle)
                 .font(.caption)
                 .lineLimit(2)
@@ -414,6 +504,9 @@ struct BookshelfView: View {
                     Label("导出 TXT", systemImage: "square.and.arrow.up")
                 }
             }
+            groupAssignMenu(ids: [book.id], current: book.groupId) {
+                Label(groupStore.group(id: book.groupId).map { "分组：\($0.name)" } ?? "移到分组", systemImage: "folder")
+            }
             Divider()
             Button(role: .destructive) {
                 removingBook = book
@@ -432,10 +525,11 @@ struct BookshelfView: View {
     }
 
     private func toggleSelectAll() {
-        if selection.count == bookStore.books.count {
+        let ids = Set(visibleBooks.map { $0.id })
+        if !ids.isEmpty && selection == ids {
             selection = []
         } else {
-            selection = Set(bookStore.books.map { $0.id })
+            selection = ids
         }
     }
 
@@ -592,6 +686,172 @@ struct BookshelfView: View {
             } catch {
                 showMessage(error.localizedDescription, true)
             }
+        }
+    }
+}
+
+// MARK: - 分组 / 筛选 chips / 检查更新（界面重设计 Phase 3B）
+
+extension BookshelfView {
+    /// 当前筛选（分组被删后自动回到「全部」）
+    fileprivate var currentFilter: ShelfFilter {
+        let f = ShelfFilter(storageKey: filterKey)
+        if case .group(let id) = f, groupStore.group(id: id) == nil { return .all }
+        return f
+    }
+
+    fileprivate var visibleBooks: [Book] {
+        let f = currentFilter
+        return f == .all ? bookStore.books : bookStore.books.filter { f.matches($0) }
+    }
+
+    fileprivate func filterTitle(_ f: ShelfFilter) -> String {
+        if case .group(let id) = f { return groupStore.group(id: id)?.name ?? "分组" }
+        return f.title
+    }
+
+    fileprivate func count(_ f: ShelfFilter) -> Int {
+        f == .all ? bookStore.books.count : bookStore.books.reduce(0) { $0 + (f.matches($1) ? 1 : 0) }
+    }
+
+    /// 顶部 chips：全部 · 各分组 · 未分组 ｜ 在读 · 未读 · 有更新 · 本地（数量为 0 的智能筛选不显示，当前选中的除外）
+    fileprivate var filterChips: some View {
+        let groupFilters: [ShelfFilter] = groupStore.groups.map { .group($0.id) }
+        let ungrouped: [ShelfFilter] = groupStore.groups.isEmpty ? [] : [.ungrouped]
+        let smart = ShelfFilter.smart.filter { count($0) > 0 || $0 == currentFilter }
+        let all: [ShelfFilter] = [.all] + groupFilters + ungrouped + smart
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(all, id: \.self) { f in
+                        chip(f).id(f.storageKey)
+                    }
+                    Button {
+                        showGroupManager = true
+                    } label: {
+                        Image(systemName: "folder.badge.gearshape")
+                            .font(.subheadline)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("分组管理")
+                }
+                .padding(.horizontal, LGDesign.Spacing.lg)
+                .padding(.vertical, 6)
+            }
+            .onAppear { proxy.scrollTo(currentFilter.storageKey, anchor: .center) }
+        }
+        .background(LGDesign.pageBackground.opacity(0.96))
+    }
+
+    fileprivate func chip(_ f: ShelfFilter) -> some View {
+        let selected = f == currentFilter
+        let n = count(f)
+        return Button {
+            withAnimation(.easeInOut(duration: 0.15)) { filterKey = f.storageKey }
+        } label: {
+            HStack(spacing: 4) {
+                if f == .updated { Image(systemName: "sparkles").font(.caption2) }
+                Text(filterTitle(f))
+                Text("\(n)").foregroundStyle(selected ? Color.white.opacity(0.85) : Color.secondary)
+            }
+            .font(.subheadline.weight(selected ? .semibold : .regular))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                Capsule().fill(selected ? AnyShapeStyle(LGDesign.accent) : AnyShapeStyle(Color.secondary.opacity(0.12)))
+            )
+            .foregroundStyle(selected ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if case .group(let id) = f {
+                Button {
+                    showGroupManager = true
+                } label: {
+                    Label("管理分组", systemImage: "folder")
+                }
+                Button {
+                    selection = Set(bookStore.books.filter { $0.groupId == id }.map(\.id))
+                    filterKey = f.storageKey
+                    isSelecting = true
+                } label: {
+                    Label("多选本组书籍", systemImage: "checklist")
+                }
+            }
+        }
+    }
+
+    fileprivate func updateBadge(_ n: Int) -> some View {
+        Text(n > 99 ? "99+" : "+\(n)")
+            .font(.caption2.weight(.bold).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(Color.red))
+            .accessibilityLabel("\(n) 章更新")
+    }
+
+    /// 「移到分组」菜单：未分组 / 各分组 / 新建分组…
+    fileprivate func groupAssignMenu<L: View>(ids: [String], current: String? = nil,
+                                               @ViewBuilder label: () -> L) -> some View {
+        Menu {
+            Button {
+                bookStore.setGroup(nil, for: ids)
+                if isSelecting { exitSelecting() }
+            } label: {
+                if current == nil && ids.count == 1 {
+                    Label("未分组", systemImage: "checkmark")
+                } else {
+                    Text("未分组")
+                }
+            }
+            ForEach(groupStore.groups) { g in
+                Button {
+                    bookStore.setGroup(g.id, for: ids)
+                    if isSelecting { exitSelecting() }
+                } label: {
+                    if current == g.id && ids.count == 1 {
+                        Label(g.name, systemImage: "checkmark")
+                    } else {
+                        Text(g.name)
+                    }
+                }
+            }
+            Divider()
+            Button {
+                newGroupName = ""
+                pendingGroupBookIDs = ids
+            } label: {
+                Label("新建分组…", systemImage: "folder.badge.plus")
+            }
+        } label: {
+            label()
+        }
+    }
+
+    /// 下拉刷新：检查网络书最新章节（并发受限），结果用底部横幅提示
+    fileprivate func refreshUpdates() async {
+        guard !isCheckingUpdates else { return }
+        let targets = visibleBooks.filter { $0.supportsRuleReading }
+        guard !targets.isEmpty else {
+            showBanner("当前列表没有网络书可检查")
+            return
+        }
+        isCheckingUpdates = true
+        let summary = await ShelfUpdateChecker.check(books: targets, sources: sourceStore.sources,
+                                                    bookStore: bookStore)
+        isCheckingUpdates = false
+        showBanner(summary.message)
+    }
+
+    fileprivate func showBanner(_ text: String) {
+        withAnimation { banner = text }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if banner == text { withAnimation { banner = nil } }
         }
     }
 }

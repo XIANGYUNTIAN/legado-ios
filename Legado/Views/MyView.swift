@@ -11,6 +11,7 @@ struct MyView: View {
     @EnvironmentObject private var bookStore: BookStore
     @EnvironmentObject private var readerSettings: ReaderSettings
     @ObservedObject private var replaceStore = ReplaceRuleStore.shared
+    @ObservedObject private var history = ReadHistoryStore.shared
 
     @State private var showCheck = false
     @State private var showReaderSettings = false
@@ -66,6 +67,26 @@ struct MyView: View {
                     Button { showReaderSettings = true } label: {
                         LGTile(title: "阅读设置", systemImage: "textformat.size",
                                tint: .indigo, subtitle: "字体 / 背景 / 翻页")
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                sectionTitle("数据")
+                LazyVGrid(columns: columns, spacing: LGDesign.Spacing.md) {
+                    NavigationLink {
+                        ReadHistoryView()
+                    } label: {
+                        LGTile(title: "阅读记录", systemImage: "clock.arrow.circlepath",
+                               tint: .teal,
+                               subtitle: history.entries.isEmpty ? "暂无记录" : "\(history.entries.count) 本 · 近 7 天 \(history.booksRead(inLastDays: 7))")
+                    }
+                    .buttonStyle(.plain)
+
+                    NavigationLink {
+                        BackupView()
+                    } label: {
+                        LGTile(title: "备份与恢复", systemImage: "externaldrive.badge.icloud",
+                               tint: .green, subtitle: "WebDAV / 本地文件")
                     }
                     .buttonStyle(.plain)
                 }
@@ -214,7 +235,10 @@ struct AboutView: View {
         Feature(icon: "speaker.wave.2", text: "听书（系统朗读、跟读翻页、后台听书与迷你听书条）"),
         Feature(icon: "arrow.triangle.2.circlepath", text: "换源与失效书源自动切源，可撤销"),
         Feature(icon: "book.pages", text: "本地 CBZ/ZIP 漫画包导入"),
-        Feature(icon: "checkmark.shield", text: "书源校验：失效 / 重复检测，二维码导入")
+        Feature(icon: "checkmark.shield", text: "书源校验：失效 / 重复检测，二维码导入"),
+        Feature(icon: "folder", text: "书架分组、筛选（在读 / 未读 / 有更新 / 本地）、下拉检查更新"),
+        Feature(icon: "link", text: "外部导入：legado:// / yuedu:// 链接，文件 App 打开 TXT / EPUB / 书源 JSON"),
+        Feature(icon: "externaldrive.badge.icloud", text: "WebDAV / 本地文件备份恢复，阅读记录")
     ]
 
     var body: some View {
@@ -252,7 +276,7 @@ struct AboutView: View {
             }
 
             Section("计划中") {
-                Text("WebDAV 备份与同步、阅读器菜单重排（点中央呼出、进度滑杆）、点段落从此朗读、书签与全文搜索、阅读统计、书源编辑与调试")
+                Text("WebDAV 自动备份与多端同步、点段落从此朗读、书签与全文搜索、阅读时长统计、书源编辑与调试")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

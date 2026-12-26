@@ -352,7 +352,10 @@ final class BookStore: ObservableObject {
             books[i].latestChapterTitle = latestChapterTitle
             changed = true
         }
-        if changed { persistDebounced() }
+        if changed {
+            persistDebounced()
+            ReadHistoryStore.shared.record(books[i])
+        }
     }
 
     func book(id: String) -> Book? {
@@ -423,5 +426,104 @@ final class BookStore: ObservableObject {
         guard books[i].coverRemoteURL != url else { return }
         books[i].coverRemoteURL = url
         persistDebounced()
+    }
+}
+
+// MARK: - 书架分组 / 检查更新 / 阅读记录 / 备份恢复（界面重设计 Phase 3B）
+
+extension BookStore {
+    /// 批量设置分组（nil = 移出分组）
+    func setGroup(_ groupId: String?, for ids: [String]) {
+        let set = Set(ids)
+        var changed = false
+        for i in books.indices where set.contains(books[i].id) && books[i].groupId != groupId {
+            books[i].groupId = groupId
+            changed = true
+        }
+        if changed { persist() }
+    }
+
+    /// 分组被删除：组内书籍回到未分组
+    func clearGroup(_ groupId: String) {
+        var changed = false
+        for i in books.indices where books[i].groupId == groupId {
+            books[i].groupId = nil
+            changed = true
+        }
+        if changed { persist() }
+    }
+
+    /// 从书架打开：清掉更新标记，并记一条阅读记录
+    func markOpened(_ bookID: String) {
+        guard let i = books.firstIndex(where: { $0.id == bookID }) else { return }
+        ReadHistoryStore.shared.record(books[i])
+        if books[i].newChapterCount != 0 {
+            books[i].newChapterCount = 0
+            persistDebounced()
+        }
+    }
+
+    /// 写入一次检查更新的结果（章节数 + 最新章），返回新章节数
+    @discardableResult
+    func applyUpdateCheck(bookID: String, total: Int, latestTitle: String?) -> Int {
+        guard total > 0, let i = books.firstIndex(where: { $0.id == bookID }) else { return 0 }
+        let added = ShelfUpdateRule.newChapters(oldTotal: books[i].totalChapterCount,
+                                                oldLatest: books[i].latestChapterTitle,
+                                                newTotal: total, newLatest: latestTitle)
+        books[i].totalChapterCount = total
+        if let latestTitle, !latestTitle.isEmpty { books[i].latestChapterTitle = latestTitle }
+        if added > 0 { books[i].newChapterCount += added }
+        persistDebounced()
+        return added
+    }
+
+    /// 从备份恢复书架：按 id（其次 书源+bookUrl）合并。
+    /// - 书架上已有：进度以较新的 lastReadAt 为准，分组 / 换源记录取备份
+    /// - 书架上没有：规则书直接加入；本地书（文件不在备份里）只有本机仍有同名文件时才加入
+    /// 返回 (新增, 更新, 跳过)
+    func restoreShelf(_ incoming: [Book]) -> (added: Int, updated: Int, skipped: Int) {
+        var added = 0, updated = 0, skipped = 0
+        var merged = books
+        for var b in incoming {
+            let idx = merged.firstIndex(where: { $0.id == b.id })
+                ?? (b.supportsRuleReading ? merged.firstIndex(where: {
+                    $0.supportsRuleReading && $0.sourceId == b.sourceId && $0.bookUrl == b.bookUrl
+                }) : nil)
+            if let idx {
+                var cur = merged[idx]
+                let curRead = cur.lastReadAt ?? .distantPast
+                let newRead = b.lastReadAt ?? .distantPast
+                if newRead > curRead {
+                    cur.lastChapterIndex = b.lastChapterIndex
+                    cur.lastReadAt = b.lastReadAt
+                    cur.lastChapterTitle = b.lastChapterTitle ?? cur.lastChapterTitle
+                }
+                if cur.supportsRuleReading && b.supportsRuleReading && newRead > curRead {
+                    cur.sourceId = b.sourceId
+                    cur.bookUrl = b.bookUrl
+                    cur.originName = b.originName
+                    cur.sourceSwitch = b.sourceSwitch
+                }
+                cur.groupId = b.groupId ?? cur.groupId
+                cur.totalChapterCount = cur.totalChapterCount ?? b.totalChapterCount
+                cur.latestChapterTitle = cur.latestChapterTitle ?? b.latestChapterTitle
+                cur.coverRemoteURL = cur.coverRemoteURL ?? b.coverRemoteURL
+                merged[idx] = cur
+                updated += 1
+            } else if b.supportsRuleReading {
+                b.newChapterCount = 0
+                merged.append(b)
+                added += 1
+            } else if let rel = b.fileRelativePath,
+                      FileManager.default.fileExists(atPath: documentsDir.appendingPathComponent(rel).path) {
+                merged.append(b)
+                added += 1
+            } else {
+                skipped += 1
+            }
+        }
+        books = merged
+        persist()
+        return (added, updated, skipped)
     }
 }
