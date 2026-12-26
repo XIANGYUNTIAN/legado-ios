@@ -38,6 +38,9 @@ jobs:
       - name: Logic tests (comic archive sort / filter / chapters)
         run: bash tools/comic_archive_harness/run.sh
 
+      - name: Logic tests (legado:// / yuedu:// import links, file routing, shelf update rule)
+        run: bash tools/url_scheme_harness/run.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

@@ -42,6 +42,28 @@ final class PagePositionStore {
         persist()
     }
 
+    /// 当前全部记录的原始 JSON（备份用；与 page_position.json 同格式）
+    func exportJSON() -> Data? {
+        try? JSONEncoder().encode(records)
+    }
+
+    /// 备份恢复：本机没有的书直接补上；本机已有的，只有当备份记录的章节就是该书（恢复后）
+    /// 当前所在章、而本机记录不在这一章时才采用备份。返回采用的条数。
+    @discardableResult
+    func merge(rawJSON: Data, currentChapter: (String) -> Int?) -> Int {
+        guard let incoming = try? JSONDecoder().decode([String: Record].self, from: rawJSON) else { return 0 }
+        var taken = 0
+        for (bookId, rec) in incoming {
+            if let local = records[bookId] {
+                guard let cur = currentChapter(bookId), rec.chapter == cur, local.chapter != cur else { continue }
+            }
+            records[bookId] = rec
+            taken += 1
+        }
+        if taken > 0 { persist() }
+        return taken
+    }
+
     private func load() {
         // 整文件解码失败时先备份原文件，避免下次保存覆盖全部阅读位置
         guard let decoded = JSONFileGuard.load([String: Record].self, from: fileURL) else { return }
