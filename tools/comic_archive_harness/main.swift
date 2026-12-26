@@ -68,21 +68,29 @@ func le16(_ v: Int) -> [UInt8] { [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)] }
 func le32(_ v: Int) -> [UInt8] { le16(v & 0xFFFF) + le16((v >> 16) & 0xFFFF) }
 /// 生成 stored（不压缩）ZIP；flags 逐条指定（bit0 = 加密）
 func makeZip(_ files: [(name: String, data: [UInt8], flags: Int)]) -> Data {
+    // 逐段追加（长 + 链会让类型检查超时）
     var out: [UInt8] = []
     var central: [UInt8] = []
+    let localSig: [UInt8] = [0x50, 0x4B, 0x03, 0x04]
+    let centralSig: [UInt8] = [0x50, 0x4B, 0x01, 0x02]
+    let endSig: [UInt8] = [0x50, 0x4B, 0x05, 0x06]
     for f in files {
-        let name = Array(f.name.utf8)
-        let offset = out.count
-        out += [0x50, 0x4B, 0x03, 0x04] + le16(20) + le16(f.flags) + le16(0) + le16(0) + le16(0)
-            + le32(0) + le32(f.data.count) + le32(f.data.count) + le16(name.count) + le16(0) + name + f.data
-        central += [0x50, 0x4B, 0x01, 0x02] + le16(20) + le16(20) + le16(f.flags) + le16(0) + le16(0) + le16(0)
-            + le32(0) + le32(f.data.count) + le32(f.data.count) + le16(name.count) + le16(0) + le16(0)
-            + le16(0) + le16(0) + le32(0) + le32(offset) + name
+        let name: [UInt8] = Array(f.name.utf8)
+        let offset: Int = out.count
+        let size: Int = f.data.count
+        let local: [[UInt8]] = [localSig, le16(20), le16(f.flags), le16(0), le16(0), le16(0),
+                                le32(0), le32(size), le32(size), le16(name.count), le16(0), name, f.data]
+        for part in local { out.append(contentsOf: part) }
+        let entry: [[UInt8]] = [centralSig, le16(20), le16(20), le16(f.flags), le16(0), le16(0), le16(0),
+                                le32(0), le32(size), le32(size), le16(name.count), le16(0), le16(0),
+                                le16(0), le16(0), le32(0), le32(offset), name]
+        for part in entry { central.append(contentsOf: part) }
     }
-    let cdOffset = out.count
-    out += central
-    out += [0x50, 0x4B, 0x05, 0x06] + le16(0) + le16(0) + le16(files.count) + le16(files.count)
-        + le32(central.count) + le32(cdOffset) + le16(0)
+    let cdOffset: Int = out.count
+    out.append(contentsOf: central)
+    let eocd: [[UInt8]] = [endSig, le16(0), le16(0), le16(files.count), le16(files.count),
+                           le32(central.count), le32(cdOffset), le16(0)]
+    for part in eocd { out.append(contentsOf: part) }
     return Data(out)
 }
 func probe(_ data: Data) -> ZipDirectoryProbe? {
