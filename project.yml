@@ -44,6 +44,7 @@ targets:
         UILaunchScreen: {}
         # 文件 App / 其他应用「共享 → 阅读」打开漫画包；系统拷贝到 Documents/Inbox 后走 onOpenURL
         LSSupportsOpeningDocumentsInPlace: false
+        # 「用其他应用打开」：TXT / EPUB 书籍、书源·订阅源·替换规则 JSON（txt 也可能是书源，按内容判断）
         CFBundleDocumentTypes:
           - CFBundleTypeName: Comic Book Archive
             CFBundleTypeRole: Viewer
@@ -51,6 +52,28 @@ targets:
             LSItemContentTypes:
               - com.legado.cbz
               - public.zip-archive
+          - CFBundleTypeName: Plain Text Book
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.plain-text
+          - CFBundleTypeName: EPUB Book
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - org.idpf.epub-container
+          - CFBundleTypeName: Legado Rules JSON
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.json
+        # legado:// / yuedu:// 导入链接（legado://import/bookSource?src=… 等，见 ExternalImportLink.swift）
+        CFBundleURLTypes:
+          - CFBundleURLName: com.legado.ios.import
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes:
+              - legado
+              - yuedu
         UTImportedTypeDeclarations:
           - UTTypeIdentifier: com.legado.cbz
             UTTypeDescription: Comic Book Archive (CBZ)

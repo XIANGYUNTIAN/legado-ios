@@ -11,6 +11,10 @@ struct ContentView: View {
     @EnvironmentObject private var shelfSettings: BookshelfSettings
     /// 「用其他应用打开 / 共享到 阅读」导入结果提示
     @State private var openInMessage: String?
+    /// legado:// / yuedu:// 导入链接：先确认再导入（网页也能唤起 scheme，不能静默导入）
+    @State private var pendingLink: ExternalImportLink?
+    /// 用其他应用打开的本应用备份文件：确认后合并恢复
+    @State private var pendingBackup: BackupService.Parsed?
 
     var body: some View {
         TabView {
@@ -65,8 +69,43 @@ struct ContentView: View {
         }
         // 文件 App / 其他应用「共享 → 阅读」：系统把文件拷到 Documents/Inbox 后回调这里
         .onOpenURL { url in
-            guard url.isFileURL else { return }
-            Task { await importOpenedFile(url) }
+            if url.isFileURL {
+                Task { await importOpenedFile(url) }
+            } else if ExternalImportLinkParser.isImportScheme(url) {
+                handleImportLink(url)
+            }
+        }
+        .alert("导入\(pendingLink?.kind.title ?? "")", isPresented: Binding(
+            get: { pendingLink != nil },
+            set: { if !$0 { pendingLink = nil } }
+        )) {
+            Button("导入") {
+                if let link = pendingLink {
+                    pendingLink = nil
+                    Task { await runImportLink(link) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingLink = nil }
+        } message: {
+            Text("来源：\(pendingLink?.payload.displaySource ?? "")\n同地址的已有项会被更新。")
+        }
+        .alert("恢复备份", isPresented: Binding(
+            get: { pendingBackup != nil },
+            set: { if !$0 { pendingBackup = nil } }
+        )) {
+            Button("合并恢复全部") {
+                if let parsed = pendingBackup {
+                    pendingBackup = nil
+                    Task {
+                        openInMessage = await BackupService.restore(
+                            parsed, sections: Set(parsed.availableSections), bookStore: bookStore,
+                            sourceStore: sourceStore, subscriptionStore: subscriptionStore)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { pendingBackup = nil }
+        } message: {
+            Text("\(pendingBackup?.summary ?? "")\n合并恢复，不会删除本机已有内容。要选择部分内容请到「我的 › 备份与恢复 › 从文件恢复」。")
         }
         .alert("导入", isPresented: Binding(get: { openInMessage != nil },
                                           set: { if !$0 { openInMessage = nil } })) {
@@ -87,8 +126,54 @@ struct ContentView: View {
 
 extension ContentView {
     @MainActor
+    fileprivate func handleImportLink(_ url: URL) {
+        do {
+            pendingLink = try ExternalImportLinkParser.parse(url)
+        } catch {
+            openInMessage = "无法导入：\(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    fileprivate func runImportLink(_ link: ExternalImportLink) async {
+        do {
+            openInMessage = try await ExternalImportRouter.run(link, sourceStore: sourceStore,
+                                                               subscriptionStore: subscriptionStore)
+        } catch {
+            openInMessage = "导入失败：\(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
     fileprivate func importOpenedFile(_ url: URL) async {
         let inInbox = url.path.contains("/Documents/Inbox/")
+        // txt / json：先看内容是书、规则 JSON 还是备份
+        let head = await Task.detached { ExternalImportIO.readHead(url) }.value
+        switch ExternalFileRoute.classify(ext: url.pathExtension, head: head) {
+        case .rules(let kind):
+            do {
+                openInMessage = try await ExternalImportRouter.importRules(
+                    text: head ?? "", kind: kind, sourceStore: sourceStore, subscriptionStore: subscriptionStore)
+            } catch {
+                openInMessage = "导入失败：\(error.localizedDescription)"
+            }
+            if inInbox { try? FileManager.default.removeItem(at: url) }
+            return
+        case .backup:
+            do {
+                pendingBackup = try BackupService.parse(Data((head ?? "").utf8))
+            } catch {
+                openInMessage = "无法读取备份：\(error.localizedDescription)"
+            }
+            if inInbox { try? FileManager.default.removeItem(at: url) }
+            return
+        case .unknownJSON:
+            openInMessage = "无法识别的 JSON：不是书源、订阅源、替换规则或备份文件"
+            if inInbox { try? FileManager.default.removeItem(at: url) }
+            return
+        case .comicArchive, .book:
+            break
+        }
         let isComic = await Task.detached { BookStore.shouldImportAsComic(url) }.value
         do {
             if isComic {
