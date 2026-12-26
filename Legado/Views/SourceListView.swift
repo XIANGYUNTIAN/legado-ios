@@ -24,6 +24,7 @@ struct SourceListView: View {
     @State private var showScan = false
     @State private var showExport = false
     @State private var showCheck = false
+    @State private var showMaker = false
 
     // 本地文件导入结果提示
     @State private var importResult: String?
@@ -245,6 +246,12 @@ struct SourceListView: View {
                             } label: {
                                 Label("从文件导入", systemImage: "folder")
                             }
+                            Divider()
+                            Button {
+                                showMaker = true
+                            } label: {
+                                Label("制作书源", systemImage: "wand.and.stars")
+                            }
                         } label: {
                             Image(systemName: "plus")
                         }
@@ -266,6 +273,10 @@ struct SourceListView: View {
         }
         .sheet(isPresented: $showImport) {
             ImportSourceView()
+        }
+        .sheet(isPresented: $showMaker) {
+            SourceMakerView()
+                .environmentObject(store)
         }
         .sheet(isPresented: $showScan) {
             QRSourceScanSheet()
@@ -299,11 +310,18 @@ struct SourceListView: View {
         }
         .overlay {
             if store.sources.isEmpty {
-                ContentUnavailableView(
-                    "暂无书源",
-                    systemImage: "server.rack",
-                    description: Text("点击右上角 + 导入 legado 格式书源 JSON")
-                )
+                ContentUnavailableView {
+                    Label("暂无书源", systemImage: "server.rack")
+                } description: {
+                    Text("点击右上角 + 导入 legado 格式书源 JSON，或输入小说网站网址自动制作书源")
+                } actions: {
+                    Button {
+                        showMaker = true
+                    } label: {
+                        Label("制作书源", systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             }
         }
         .alert("书源导入", isPresented: Binding(
