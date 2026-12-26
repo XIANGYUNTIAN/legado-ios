@@ -3,9 +3,21 @@ import SwiftUI
 struct SourceDetailView: View {
     @EnvironmentObject private var store: BookSourceStore
     let source: BookSource
+    /// 从发现页「规则」打开时不再显示「发现」入口（避免 发现→详情→发现 循环）
+    var showsExploreLink: Bool = true
 
     var body: some View {
         List {
+            if showsExploreLink, source.hasUsableExploreUrl {
+                Section {
+                    NavigationLink {
+                        SourceExploreView(source: source)
+                    } label: {
+                        Label("发现（分类书单）", systemImage: "safari")
+                    }
+                }
+            }
+
             Section("基本信息") {
                 LabeledContent("名称", value: source.bookSourceName.isEmpty ? "未命名" : source.bookSourceName)
                 LabeledContent("分组", value: source.bookSourceGroup ?? "未分组")

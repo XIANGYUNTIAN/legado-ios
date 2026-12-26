@@ -90,7 +90,15 @@ struct SourceExploreView: View {
         }
         .onAppear { if !didLoad { load(force: false) } }
         .sheet(isPresented: $showDetail) {
-            SourceDetailView(source: source)
+            // 包一层 NavigationStack：详情里的「站点浏览 / 规则 / 测试台」是 NavigationLink，裸 sheet 里点不动
+            NavigationStack {
+                SourceDetailView(source: source, showsExploreLink: false)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showDetail = false }
+                        }
+                    }
+            }
         }
         .sheet(isPresented: $showBrowser) {
             if let site = source.siteURLs.first {
@@ -235,6 +243,9 @@ struct ExploreBookListView: View {
     @State private var errorMessage: String?
     @State private var didStart = false
     @State private var addedMessage: String?
+    /// 行点按 → 书籍详情
+    @State private var detailCandidate: Book?
+    @State private var detailIntro: String?
 
     var body: some View {
         Group {
@@ -270,6 +281,14 @@ struct ExploreBookListView: View {
         }
         .navigationTitle(kind.title.isEmpty ? source.bookSourceName : kind.title)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: Binding(
+            get: { detailCandidate != nil },
+            set: { if !$0 { detailCandidate = nil } }
+        )) {
+            if let candidate = detailCandidate {
+                BookDetailView(book: candidate, intro: detailIntro)
+            }
+        }
         .onAppear {
             if !didStart {
                 didStart = true
@@ -413,6 +432,15 @@ struct ExploreBookListView: View {
             }
             .buttonStyle(.borderless)
         }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            // 行点按 → 书籍详情（简介 / 换源 / 加入书架 / 开始阅读）；⊕ 仍为快捷加入
+            guard !book.bookUrl.isEmpty else { return }
+            detailIntro = book.intro
+            detailCandidate = Book.candidate(from: book,
+                                             fallbackSourceId: source.bookSourceUrl,
+                                             fallbackSourceName: source.bookSourceName)
+        }
     }
 
     private func addToShelf(_ book: ExploredBook) {
@@ -438,7 +466,10 @@ struct ExploreBookListView: View {
             originName: source.bookSourceName,
             coverRemoteURL: book.coverUrl.isEmpty ? nil : book.coverUrl
         )
-        bookStore.addBook(newBook)
+        var stored = newBook
+        stored.originalSourceId = source.bookSourceUrl
+        if !book.lastChapter.isEmpty { stored.latestChapterTitle = book.lastChapter }
+        bookStore.addBook(stored)
         addedMessage = "已加入书架：《\(newBook.title)》"
     }
 }

@@ -244,7 +244,8 @@ final class ListeningSession: ObservableObject {
         if book.supportsRuleReading, let chapter = chapters[safe: index] {
             bookStore.updateProgress(bookID: book.id, chapterIndex: index,
                                      chapterTitle: chapter.rawTitle ?? chapter.title,
-                                     totalChapters: chapters.count)
+                                     totalChapters: chapters.count,
+                                     latestChapterTitle: chapters.last?.title)
         } else {
             bookStore.updateProgress(bookID: book.id, chapterIndex: index)
         }

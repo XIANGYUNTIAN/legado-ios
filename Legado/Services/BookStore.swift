@@ -331,7 +331,8 @@ final class BookStore: ObservableObject {
     /// 持久化阅读进度（章节下标 + 时间），供阅读器跨会话恢复。
     /// chapterTitle / totalChapters 供换源时按章节名对齐进度（可不传，保持原值）。
     func updateProgress(bookID: String, chapterIndex: Int,
-                        chapterTitle: String? = nil, totalChapters: Int? = nil) {
+                        chapterTitle: String? = nil, totalChapters: Int? = nil,
+                        latestChapterTitle: String? = nil) {
         guard let i = books.firstIndex(where: { $0.id == bookID }) else { return }
         var changed = false
         if books[i].lastChapterIndex != chapterIndex {
@@ -345,6 +346,10 @@ final class BookStore: ObservableObject {
         }
         if let totalChapters, totalChapters > 0, books[i].totalChapterCount != totalChapters {
             books[i].totalChapterCount = totalChapters
+            changed = true
+        }
+        if let latestChapterTitle, !latestChapterTitle.isEmpty, books[i].latestChapterTitle != latestChapterTitle {
+            books[i].latestChapterTitle = latestChapterTitle
             changed = true
         }
         if changed { persistDebounced() }

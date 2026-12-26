@@ -131,8 +131,12 @@ struct BookReaderView: View {
     /// 当前阅读的书。@State：换源 / 切回原书源会替换 sourceId、bookUrl 与进度，阅读器原地刷新。
     @State private var book: Book
 
-    init(book: Book) {
+    /// 书架长按「缓存」进入：目录加载完后自动打开下载面板（一次性）
+    @State private var pendingOpenDownload: Bool
+
+    init(book: Book, openDownloadOnLoad: Bool = false) {
         _book = State(initialValue: book)
+        _pendingOpenDownload = State(initialValue: openDownloadOnLoad)
     }
 
     @EnvironmentObject private var sourceStore: BookSourceStore
@@ -174,6 +178,8 @@ struct BookReaderView: View {
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
     @State private var showChapterList = false
+    /// 目录倒序（仅本次阅读会话）
+    @State private var chapterListReversed = false
     @State private var showSettings = false
     @State private var didLoad = false
     /// 显式切章时 +1，触发滚动到顶部（章节追加/前插不触发，避免打断阅读）
@@ -471,6 +477,12 @@ struct BookReaderView: View {
             .onReceive(Self.replaceRulesChanged) { _ in reapplyReplaceRules() }
             // 退出阅读器：取消在跑的下载（审计 #22）
             .onDisappear { downloadTask?.cancel() }
+            .onChange(of: chapters.count) { _, count in
+                if pendingOpenDownload, count > 0 {
+                    pendingOpenDownload = false
+                    showDownload = true
+                }
+            }
             .onAppear {
                 if !countedVisible {
                     countedVisible = true
@@ -1096,30 +1108,56 @@ struct BookReaderView: View {
 
     private var chapterListSheet: some View {
         NavigationStack {
-            List(chapters.indices, id: \.self) { index in
-                let chapter = chapters[index]
-                Button {
-                    userJump(to: index)
-                    showChapterList = false
-                } label: {
-                    HStack {
-                        Text(chapter.title)
-                            .foregroundStyle(currentIndex == index ? settings.effectiveForeground : .primary)
-                        Spacer()
-                        if currentIndex == index {
-                            Image(systemName: "checkmark")
-                                .foregroundStyle(.tint)
+            ScrollViewReader { proxy in
+                List(chapterListOrder, id: \.self) { index in
+                    let chapter = chapters[index]
+                    Button {
+                        userJump(to: index)
+                        showChapterList = false
+                    } label: {
+                        HStack {
+                            Text(chapter.title)
+                                .foregroundStyle(currentIndex == index ? settings.effectiveForeground : .primary)
+                            Spacer()
+                            if currentIndex == index {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(.tint)
+                            }
                         }
                     }
+                    .id(index)
                 }
+                // 打开即定位到当前章（居中）；倒序切换后重新定位
+                .onAppear { scrollChapterList(proxy) }
+                .onChange(of: chapterListReversed) { _, _ in scrollChapterList(proxy) }
             }
             .navigationTitle("目录（\(chapters.count)章）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        chapterListReversed.toggle()
+                    } label: {
+                        Label(chapterListReversed ? "正序" : "倒序", systemImage: "arrow.up.arrow.down")
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { showChapterList = false }
                 }
             }
+        }
+    }
+
+    private var chapterListOrder: [Int] {
+        chapterListReversed ? Array(chapters.indices.reversed()) : Array(chapters.indices)
+    }
+
+    private func scrollChapterList(_ proxy: ScrollViewProxy) {
+        guard chapters.indices.contains(currentIndex) else { return }
+        let target = currentIndex
+        // List 首帧还没布局完，延后一拍再滚，否则大目录偶发不动
+        DispatchQueue.main.async {
+            proxy.scrollTo(target, anchor: .center)
         }
     }
 
@@ -1791,7 +1829,8 @@ struct BookReaderView: View {
         if book.supportsRuleReading, let ch = chapters[safe: index] {
             bookStore.updateProgress(bookID: book.id, chapterIndex: index,
                                      chapterTitle: ch.rawTitle ?? ch.title,
-                                     totalChapters: chapters.count)
+                                     totalChapters: chapters.count,
+                                     latestChapterTitle: chapters.last?.title)
         } else {
             bookStore.updateProgress(bookID: book.id, chapterIndex: index)
         }

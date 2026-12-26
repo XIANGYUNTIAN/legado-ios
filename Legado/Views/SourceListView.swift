@@ -22,14 +22,10 @@ struct SourceListView: View {
                 if isSelecting {
                     selectableRow(source)
                 } else {
-                    // 可自动发现的进发现页；exploreUrl 是 JS 规则/不可请求的进详情页，
-                    // 避免打开已存书源即触发无效网络请求并报 "unsupported URL"
+                    // 点书源统一进详情（启停 / 类型 / 规则 / 测试台）；有发现地址的在详情里点「发现」进分类页。
+                    // 发现页卡片的「单独打开」仍直达分类页。
                     NavigationLink {
-                        if source.hasUsableExploreUrl {
-                            SourceExploreView(source: source)
-                        } else {
-                            SourceDetailView(source: source)
-                        }
+                        SourceDetailView(source: source)
                     } label: {
                         rowLabel(source)
                     }

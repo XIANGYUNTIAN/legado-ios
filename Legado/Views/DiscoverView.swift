@@ -22,6 +22,8 @@ struct DiscoverView: View {
     @State private var kindsBySource: [String: [ExploreKind]] = [:]
     @State private var loadingSources: Set<String> = []
     @State private var kindErrors: [String: String] = [:]
+    /// 右上 🔍：搜书（与书架同一个 BookSearchView）
+    @State private var showSearch = false
 
     /// 可发现的书源
     private var exploreSources: [BookSource] {
@@ -98,6 +100,19 @@ struct DiscoverView: View {
         .background(LGDesign.pageBackground)
         .navigationTitle("发现")
         .searchable(text: $query, prompt: "筛选书源")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showSearch = true
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .accessibilityLabel("搜索书籍")
+            }
+        }
+        .sheet(isPresented: $showSearch) {
+            BookSearchView()
+        }
         .overlay {
             if exploreSources.isEmpty {
                 ContentUnavailableView(

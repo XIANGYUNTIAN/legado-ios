@@ -28,11 +28,14 @@ struct BookshelfView: View {
     @State private var exportURL: URL? = nil
     @State private var showExport = false
 
-    // 行内详情展开
-    @State private var expandedIDs: Set<String> = []
-
     // 换源（长按书籍）
     @State private var switchingBook: Book? = nil
+
+    // 长按：书籍详情 / 缓存（打开阅读器并弹下载面板）/ 移出书架
+    @State private var detailBook: Book? = nil
+    @State private var showDetail = false
+    @State private var openDownloadOnLoad = false
+    @State private var removingBook: Book? = nil
 
     var body: some View {
         Group {
@@ -61,54 +64,14 @@ struct BookshelfView: View {
                             Text(selection.count == bookStore.books.count ? "取消全选" : "全选")
                         }
                     } else {
-                        Menu {
-                            Button {
-                                DocumentImporter.present(
-                                    onPick: { url in handlePickedURL(url) },
-                                    onCancel: { }
-                                )
-                            } label: {
-                                Label("本地导入书籍（TXT/EPUB/PDF/DOCX/MOBI/AZW3/CBZ 漫画）", systemImage: "square.and.arrow.down.on.square")
-                            }
-                            Button {
-                                showURLSheet = true
-                            } label: {
-                                Label("URL 添加书籍", systemImage: "link")
-                            }
-                        } label: {
-                            Image(systemName: "plus")
-                        }
+                        // 书架右上只留 🔍 + ⋯（参考小浣熊）；低频动作全部收进 ⋯
                         Button {
-                            shelfSettings.layout = (shelfSettings.layout == .grid) ? .list : .grid
-                            shelfSettings.save()
+                            showSearch = true
                         } label: {
-                            Image(systemName: shelfSettings.layout == .grid ? "list.bullet" : "square.grid.2x2")
+                            Image(systemName: "magnifyingglass")
                         }
-                        if shelfSettings.layout == .grid {
-                            Menu {
-                                ForEach(BookshelfSettings.gridColumnOptions, id: \.self) { n in
-                                    Button {
-                                        shelfSettings.gridColumns = n
-                                        shelfSettings.save()
-                                    } label: {
-                                        Label("\(n) 列", systemImage: shelfSettings.gridColumns == n ? "checkmark" : "")
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: "slider.horizontal.3")
-                            }
-                        }
-                        Button {
-                            tapExport()
-                        } label: {
-                            Image(systemName: "square.and.arrow.up")
-                        }
-                        Button {
-                            tapDelete()
-                        } label: {
-                            Image(systemName: "trash")
-                                .foregroundStyle(.red)
-                        }
+                        .accessibilityLabel("搜索书籍")
+                        moreMenu
                     }
                 }
             }
@@ -142,8 +105,28 @@ struct BookshelfView: View {
         }
         .navigationDestination(isPresented: $showReader) {
             if let book = selectedBook {
-                BookReaderView(book: book)
+                BookReaderView(book: book, openDownloadOnLoad: openDownloadOnLoad)
             }
+        }
+        .navigationDestination(isPresented: $showDetail) {
+            if let book = detailBook {
+                BookDetailView(book: book)
+            }
+        }
+        .onChange(of: showReader) { _, shown in
+            if !shown { openDownloadOnLoad = false }
+        }
+        .confirmationDialog("移出书架", isPresented: Binding(
+            get: { removingBook != nil },
+            set: { if !$0 { removingBook = nil } }
+        ), presenting: removingBook) { book in
+            Button("移出《\(book.displayTitle)》", role: .destructive) {
+                bookStore.delete(ids: [book.id])
+                removingBook = nil
+            }
+            Button("取消", role: .cancel) { removingBook = nil }
+        } message: { _ in
+            Text("将从书架删除这本书（本地书会一并删除文件），且不可恢复。")
         }
         .sheet(isPresented: $showURLSheet) {
             AddBookByURLView { msg, isErr in
@@ -180,7 +163,7 @@ struct BookshelfView: View {
                 ContentUnavailableView(
                     "书架还是空的",
                     systemImage: "books.vertical",
-                    description: Text("顶部搜索框：按书源搜索；右上角 + ：本地导入 / URL 添加书籍")
+                    description: Text("右上角 🔍 按书源搜书；⋯ 里可本地导入 / URL 添加书籍")
                 )
                 .allowsHitTesting(false)
             }
@@ -196,71 +179,129 @@ struct BookshelfView: View {
     // MARK: - 行视图
 
     private func bookRow(_ book: Book) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                if isSelecting {
-                    Image(systemName: selection.contains(book.id) ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(selection.contains(book.id) ? Color.accentColor : Color.secondary)
-                        .font(.title3)
-                }
-                BookCoverView(book: book)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(book.displayTitle)
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                    Text(book.author)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                LGTag(text: book.format.rawValue.uppercased())
-                // 展开/收起详情
-                Button {
-                    if expandedIDs.contains(book.id) { expandedIDs.remove(book.id) }
-                    else { expandedIDs.insert(book.id) }
-                } label: {
-                    Image(systemName: expandedIDs.contains(book.id) ? "chevron.up" : "chevron.down")
-                        .foregroundStyle(.secondary)
-                }
+        HStack(spacing: 12) {
+            if isSelecting {
+                Image(systemName: selection.contains(book.id) ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selection.contains(book.id) ? Color.accentColor : Color.secondary)
+                    .font(.title3)
             }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if isSelecting {
-                    toggle(book)
+            BookCoverView(book: book)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(book.displayTitle)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(book.author)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let progress = ShelfProgressText.progress(book) {
+                    Text("读到 \(progress)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 } else {
-                    selectedBook = book
-                    showReader = true
+                    Text("未读")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                if let latest = book.latestChapterTitle, !latest.isEmpty {
+                    Text("最新 \(latest)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                if let fraction = progressFraction(book) {
+                    ProgressView(value: fraction)
+                        .progressViewStyle(.linear)
+                        .tint(LGDesign.accent)
+                        .frame(maxWidth: 160)
                 }
             }
-            .contextMenu { sourceSwitchMenu(book) }
-            // 行内展开的详情（点击行右侧箭头展开/收起，避免进入二级详情页）
-            if expandedIDs.contains(book.id) {
-                bookDetails(book)
+            Spacer()
+            LGTag(text: book.format.rawValue.uppercased())
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isSelecting {
+                toggle(book)
+            } else {
+                openReader(book)
             }
         }
+        .contextMenu { bookContextMenu(book) }
+    }
+
+    /// 阅读进度（0…1）；没有章节总数时不画进度条
+    private func progressFraction(_ book: Book) -> Double? {
+        guard let total = book.totalChapterCount, total > 0,
+              book.lastReadAt != nil || book.lastChapterIndex > 0 else { return nil }
+        return min(1, Double(book.lastChapterIndex + 1) / Double(total))
+    }
+
+    private func openReader(_ book: Book, download: Bool = false) {
+        selectedBook = book
+        openDownloadOnLoad = download
+        showReader = true
+    }
+
+    // MARK: - 右上 ⋯ 菜单
+
+    private var moreMenu: some View {
+        Menu {
+            Section("添加书籍") {
+                Button {
+                    DocumentImporter.present(
+                        onPick: { url in handlePickedURL(url) },
+                        onCancel: { }
+                    )
+                } label: {
+                    Label("本地导入（TXT/EPUB/PDF/DOCX/MOBI/AZW3/CBZ）", systemImage: "square.and.arrow.down.on.square")
+                }
+                Button {
+                    showURLSheet = true
+                } label: {
+                    Label("URL 添加书籍", systemImage: "link")
+                }
+            }
+            Section("布局") {
+                Picker("布局", selection: Binding(
+                    get: { shelfSettings.layout },
+                    set: { shelfSettings.layout = $0; shelfSettings.save() }
+                )) {
+                    Label("列表", systemImage: "list.bullet").tag(BookshelfSettings.Layout.list)
+                    Label("网格", systemImage: "square.grid.2x2").tag(BookshelfSettings.Layout.grid)
+                }
+                if shelfSettings.layout == .grid {
+                    Picker("网格列数", selection: Binding(
+                        get: { shelfSettings.gridColumns },
+                        set: { shelfSettings.gridColumns = $0; shelfSettings.save() }
+                    )) {
+                        ForEach(BookshelfSettings.gridColumnOptions, id: \.self) { n in
+                            Text("\(n) 列").tag(n)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+            }
+            Section {
+                Button {
+                    enterSelecting()
+                } label: {
+                    Label("批量管理（导出 / 删除）", systemImage: "checklist")
+                }
+                .disabled(bookStore.books.isEmpty)
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("更多")
     }
 
     // MARK: - 列表 / 网格渲染
 
-    /// 书架顶部搜索入口（参考小浣熊阅读：搜索放在书架顶部）。选择态下隐藏。
-    @ViewBuilder
-    private var searchHeader: some View {
-        if !isSelecting {
-            LGSearchEntry(placeholder: "搜索书名 / 作者（全部书源）") {
-                showSearch = true
-            }
-        }
-    }
-
     private var listShelf: some View {
         List {
-            if !isSelecting {
-                searchHeader
-                    .listRowInsets(EdgeInsets(top: LGDesign.Spacing.sm, leading: 0,
-                                              bottom: LGDesign.Spacing.sm, trailing: 0))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-            }
             Section {
                 ForEach(bookStore.books) { book in
                     bookRow(book)
@@ -277,7 +318,6 @@ struct BookshelfView: View {
     private var gridShelf: some View {
         ScrollView {
             VStack(spacing: LGDesign.Spacing.md) {
-                searchHeader
                 LazyVGrid(columns: gridColumns, spacing: LGDesign.Spacing.md) {
                     ForEach(bookStore.books) { book in
                         gridCell(book)
@@ -315,6 +355,11 @@ struct BookshelfView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+            if let fraction = progressFraction(book) {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+                    .tint(LGDesign.accent)
+            }
         }
         .frame(maxWidth: .infinity)
         .lgCard(padding: LGDesign.Spacing.sm,
@@ -325,76 +370,57 @@ struct BookshelfView: View {
             if isSelecting {
                 toggle(book)
             } else {
-                selectedBook = book
-                showReader = true
+                openReader(book)
             }
         }
-        .contextMenu { sourceSwitchMenu(book) }
+        .contextMenu { bookContextMenu(book) }
     }
 
-    /// 长按菜单：换源 / 切回原书源（只对书源规则阅读的网络书显示）
+    /// 长按菜单：书籍详情 / 换源(/切回) / 缓存 / 导出 TXT / 移出书架
     @ViewBuilder
-    private func sourceSwitchMenu(_ book: Book) -> some View {
-        if !isSelecting, book.supportsRuleReading {
+    private func bookContextMenu(_ book: Book) -> some View {
+        if !isSelecting {
             Button {
-                switchingBook = book
+                detailBook = book
+                showDetail = true
             } label: {
-                Label("换源", systemImage: "arrow.triangle.2.circlepath")
-            }
-            if let rec = book.sourceSwitch, rec.sourceId?.isEmpty == false {
-                Button {
-                    if let reverted = bookStore.revertSourceSwitch(book) {
-                        showMessage("《\(reverted.displayTitle)》已切回「\(reverted.originName ?? "原书源")」", false)
-                    }
-                } label: {
-                    Label("切回原书源「\(rec.originName ?? "上一个书源")」", systemImage: "arrow.uturn.backward")
-                }
-            }
-        }
-    }
-
-    /// 行内文件详情（点击行右侧箭头展开/收起，避免进入二级详情页）
-    private func bookDetails(_ book: Book) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Divider()
-            if let size = book.fileSize {
-                HStack {
-                    Text("大小").foregroundStyle(.secondary)
-                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                }
-                .font(.caption)
-            }
-            if let p = book.fileRelativePath {
-                HStack(alignment: .top) {
-                    Text("本地文件").foregroundStyle(.secondary)
-                    Text(p).textSelection(.enabled)
-                }
-                .font(.caption)
-            }
-            if let u = book.remoteURL {
-                HStack(alignment: .top) {
-                    Text("来源链接").foregroundStyle(.secondary)
-                    Text(u).textSelection(.enabled)
-                }
-                .font(.caption)
+                Label("书籍详情", systemImage: "info.circle")
             }
             if book.supportsRuleReading {
-                Text("阅读方式：书源规则阅读")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Button {
+                    switchingBook = book
+                } label: {
+                    Label("换源", systemImage: "arrow.triangle.2.circlepath")
+                }
+                if let rec = book.sourceSwitch, rec.sourceId?.isEmpty == false {
+                    Button {
+                        if let reverted = bookStore.revertSourceSwitch(book) {
+                            showMessage("《\(reverted.displayTitle)》已切回「\(reverted.originName ?? "原书源")」", false)
+                        }
+                    } label: {
+                        Label("切回原书源「\(rec.originName ?? "上一个书源")」", systemImage: "arrow.uturn.backward")
+                    }
+                }
+                Button {
+                    openReader(book, download: true)
+                } label: {
+                    Label("缓存 / 下载", systemImage: "arrow.down.circle")
+                }
             }
-            // 单本导出 TXT（有本地文件且非 .doc 时可导）
             if bookStore.fileURL(for: book) != nil && book.format.isTextExportable {
                 Button {
                     exportSingle(book)
                 } label: {
                     Label("导出 TXT", systemImage: "square.and.arrow.up")
-                        .font(.caption)
                 }
             }
+            Divider()
+            Button(role: .destructive) {
+                removingBook = book
+            } label: {
+                Label("移出书架", systemImage: "trash")
+            }
         }
-        .padding(.leading, 34)
-        .padding(.vertical, 6)
     }
 
     // MARK: - 选择逻辑
@@ -418,7 +444,16 @@ struct BookshelfView: View {
         selection = []
     }
 
-    /// 顶部「导出」按钮：未在选择态→进入选择态；已在选择态→执行导出
+    private func enterSelecting() {
+        guard !bookStore.books.isEmpty else {
+            showMessage("书架是空的", false)
+            return
+        }
+        selection = []
+        isSelecting = true
+    }
+
+    /// 多选底部条「导出」：未在选择态→进入选择态；已在选择态→执行导出
     private func tapExport() {
         if isSelecting {
             exportSelected()
@@ -432,7 +467,7 @@ struct BookshelfView: View {
         }
     }
 
-    /// 顶部「删除」按钮：未在选择态→进入选择态；已在选择态→执行删除
+    /// 多选底部条「删除」：未在选择态→进入选择态；已在选择态→执行删除
     private func tapDelete() {
         if isSelecting {
             guard !selection.isEmpty else {
@@ -482,7 +517,7 @@ struct BookshelfView: View {
         }
     }
 
-    /// 单本导出（行内详情里的按钮）
+    /// 单本导出（长按菜单）
     private func exportSingle(_ book: Book) {
         guard let url = bookStore.fileURL(for: book) else {
             showMessage("该书没有本地文件，无法导出", true)
