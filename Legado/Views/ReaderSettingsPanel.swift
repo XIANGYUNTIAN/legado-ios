@@ -6,7 +6,18 @@ import SwiftUI
 /// 因此改动字号/字距/背景/日夜间等设置时，正文实时联动（live preview），
 /// 无需退出阅读界面——对齐 LEGADO 的设置交互。
 struct ReaderSettingsPanel: View {
+    /// 两张面板（对齐 legado 读菜单的「界面」「设置」）：
+    /// 界面 = 高频排版（背景 / 日夜 / 字体 / 字号 / 字距 / 行距 / 翻页模式与动画），正文在上方实时预览；
+    /// 设置 = 交互与行为（点击翻页 / 音量键翻页 / 屏幕常亮 / 章节标题 / 两端对齐）。
+    enum Kind: String, CaseIterable, Identifiable {
+        case appearance = "界面"
+        case behaviour = "设置"
+        var id: String { rawValue }
+    }
+
     @ObservedObject var settings: ReaderSettings
+    /// 当前显示的面板（面板头部分段控件可切换）
+    @State var kind: Kind = .appearance
     /// 面板高度上限：阅读器内 300（正文在上方实时联动）；「我的」页 sheet 里放宽（上方是示例预览）
     var maxPanelHeight: CGFloat = 300
     var onClose: () -> Void
@@ -23,8 +34,13 @@ struct ReaderSettingsPanel: View {
             .padding(.top, 8)
 
             HStack {
-                Text("阅读设置")
-                    .font(.headline)
+                Picker("面板", selection: $kind) {
+                    ForEach(Kind.allCases) { k in
+                        Text(k.rawValue).tag(k)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 180)
                 Spacer()
                 Button("完成") { onClose() }
                     .font(.subheadline.weight(.semibold))
@@ -35,15 +51,11 @@ struct ReaderSettingsPanel: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    themeRow
-                    nightRow
-                    fontRow
-                    fontSizeRow
-                    letterSpacingRow
-                    lineSpacingRow
-                    pageModeRow
-                    pageAnimationRow
-                    immersiveRow
+                    if kind == .appearance {
+                        appearanceRows
+                    } else {
+                        behaviourRows
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)
@@ -60,6 +72,62 @@ struct ReaderSettingsPanel: View {
                 .stroke(Color.primary.opacity(0.08), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.15), radius: 16, y: -4)
+    }
+
+    @ViewBuilder
+    private var appearanceRows: some View {
+        themeRow
+        nightRow
+        fontRow
+        fontSizeRow
+        letterSpacingRow
+        lineSpacingRow
+        pageModeRow
+        pageAnimationRow
+    }
+
+    @ViewBuilder
+    private var behaviourRows: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("点击翻页")
+                Spacer()
+                Picker("点击翻页", selection: bind(\.tapTurnMode)) {
+                    ForEach(ReaderSettings.TapTurnMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+            hint("仅左右翻页模式。屏幕中央始终是呼出 / 收起菜单；菜单打开时点任意处先收起菜单。")
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("音量键翻页", isOn: bind(\.volumeKeyPaging))
+            hint("仅左右翻页模式：音量 − 下一页，音量 + 上一页。朗读时音量键照常调音量。")
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("屏幕常亮", isOn: bind(\.keepScreenOn))
+            hint("阅读页内不自动锁屏，离开阅读页恢复。")
+        }
+        Toggle("显示章节标题", isOn: bind(\.showChapterHeader))
+        Toggle("两端对齐", isOn: bind(\.justified))
+    }
+
+    /// 写入即保存的绑定
+    private func bind<T>(_ keyPath: ReferenceWritableKeyPath<ReaderSettings, T>) -> Binding<T> {
+        Binding(
+            get: { settings[keyPath: keyPath] },
+            set: { value in
+                settings[keyPath: keyPath] = value
+                settings.save()
+            }
+        )
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 
     // MARK: - 背景主题色卡
@@ -94,16 +162,11 @@ struct ReaderSettingsPanel: View {
         }
     }
 
-    // MARK: - 夜间模式 / 沉浸式
+    // MARK: - 夜间模式
 
     private var nightRow: some View {
         Toggle("夜间模式", isOn: $settings.isNight)
             .onChange(of: settings.isNight) { _, _ in settings.save() }
-    }
-
-    private var immersiveRow: some View {
-        Toggle("沉浸式阅读（隐藏状态栏与工具栏）", isOn: $settings.isImmersive)
-            .onChange(of: settings.isImmersive) { _, _ in settings.save() }
     }
 
     // MARK: - 字体

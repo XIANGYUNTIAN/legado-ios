@@ -84,9 +84,27 @@ final class ReaderSettings: ObservableObject {
     @Published var pageMode: PageMode = .scroll
     @Published var pageAnimation: PageAnimation = .slide
 
-    // MARK: - 沉浸式阅读（隐藏状态栏与工具栏）
+    /// 点击翻页方式（左右翻页模式）：中央区域恒为呼出 / 收起菜单
+    enum TapTurnMode: String, CaseIterable, Codable {
+        case leftRight = "左上一页 · 右下一页"
+        case allNext   = "两侧都翻下一页"
+        case off       = "关闭"
+    }
 
-    @Published var isImmersive: Bool = false
+    // MARK: - 交互（「设置」面板）
+
+    /// 点击两侧翻页（仅左右翻页模式）
+    @Published var tapTurnMode: TapTurnMode = .leftRight
+    /// 音量键翻页（仅左右翻页模式；朗读时不拦截）
+    @Published var volumeKeyPaging: Bool = false
+    /// 阅读时屏幕常亮
+    @Published var keepScreenOn: Bool = false
+    /// 亮度跟随系统；关闭时用 brightness（0…1），退出阅读页恢复系统亮度
+    @Published var followSystemBrightness: Bool = true
+    @Published var brightness: Double = 0.5
+
+    // 注：「沉浸式」开关已移除（Phase 2）：点中央呼出 / 收起菜单是唯一行为，
+    // 旧设置文件里的 isImmersive 只读不用。
 
     /// 运行时字体就绪计数：宋体/楷体等「非预装、按需下载」CJK 字体下载完成时自增，
     /// 驱动阅读视图（尤其翻页模式）重新排版，使新字体立即生效。无需持久化。
@@ -196,7 +214,14 @@ final class ReaderSettings: ObservableObject {
         var showChapterHeader: Bool
         var pageMode: PageMode
         var pageAnimation: PageAnimation
-        var isImmersive: Bool
+        /// 旧版字段（已不用）；可选，保证新旧文件互相可解
+        var isImmersive: Bool?
+        // Phase 2 新增：全部可选，旧文件缺字段时不整体解码失败（否则会把用户排版重置为默认）
+        var tapTurnMode: TapTurnMode?
+        var volumeKeyPaging: Bool?
+        var keepScreenOn: Bool?
+        var followSystemBrightness: Bool?
+        var brightness: Double?
     }
 
     func load() {
@@ -215,7 +240,11 @@ final class ReaderSettings: ObservableObject {
         showChapterHeader = decoded.showChapterHeader
         pageMode = decoded.pageMode
         pageAnimation = decoded.pageAnimation
-        isImmersive = decoded.isImmersive
+        tapTurnMode = decoded.tapTurnMode ?? .leftRight
+        volumeKeyPaging = decoded.volumeKeyPaging ?? false
+        keepScreenOn = decoded.keepScreenOn ?? false
+        followSystemBrightness = decoded.followSystemBrightness ?? true
+        brightness = min(max(decoded.brightness ?? 0.5, 0.02), 1)
     }
 
     func save() {
@@ -225,7 +254,10 @@ final class ReaderSettings: ObservableObject {
             letterSpacing: letterSpacing, lineSpacing: lineSpacing,
             justified: justified, showChapterHeader: showChapterHeader,
             pageMode: pageMode, pageAnimation: pageAnimation,
-            isImmersive: isImmersive
+            isImmersive: false,
+            tapTurnMode: tapTurnMode, volumeKeyPaging: volumeKeyPaging,
+            keepScreenOn: keepScreenOn, followSystemBrightness: followSystemBrightness,
+            brightness: brightness
         )
         guard let data = try? JSONEncoder().encode(dataObj) else { return }
         try? data.write(to: fileURL, options: .atomic)

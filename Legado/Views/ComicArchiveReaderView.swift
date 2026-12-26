@@ -14,6 +14,7 @@ struct ComicArchiveReaderView: View {
 
     @EnvironmentObject private var bookStore: BookStore
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.dismiss) private var dismiss
 
     @State private var chapters: [ComicChapterGroup] = []
     @State private var chapterIndex = 0
@@ -21,7 +22,10 @@ struct ComicArchiveReaderView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var showChapterList = false
-    @State private var chromeHidden = false
+    /// 阅读菜单（与文本阅读器同款顶栏 / 底栏）：默认收起，点页面呼出 / 收起
+    @State private var menuVisible = false
+    /// 「设置」面板（屏幕常亮等）
+    @State private var showSettingsPanel = false
 
     private var archiveURL: URL? { bookStore.fileURL(for: book) }
 
@@ -59,24 +63,94 @@ struct ComicArchiveReaderView: View {
                 pagesView
             }
         }
-        .navigationTitle(titleText)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showChapterList = true
-                } label: {
-                    Image(systemName: "list.bullet")
-                }
-                .disabled(chapters.count <= 1)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .safeAreaInset(edge: .bottom) {
+            if showSettingsPanel {
+                ReaderSettingsPanel(settings: ReaderSettings.shared, kind: .behaviour,
+                                    onClose: { showSettingsPanel = false })
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
             }
         }
+        .overlay(alignment: .top) { topChrome }
+        .overlay(alignment: .bottom) { bottomChrome }
+        .animation(.easeInOut(duration: 0.2), value: menuVisible)
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .tabBar)
-        .toolbar(chromeHidden ? .hidden : .visible, for: .navigationBar)
-        .statusBarHidden(chromeHidden)
+        .statusBarHidden(true)
         .sheet(isPresented: $showChapterList) { chapterList }
         .task { await open(forceReopen: false) }
         .onDisappear { saveProgress() }
+        .readerSessionEffects()
+    }
+
+    // MARK: 菜单（与文本阅读器共用 ReaderChrome 组件）
+
+    private func toggleMenu() {
+        if showSettingsPanel {
+            showSettingsPanel = false
+            return
+        }
+        menuVisible.toggle()
+    }
+
+    @ViewBuilder
+    private var topChrome: some View {
+        if !showSettingsPanel, menuVisible || isLoading || errorMessage != nil {
+            ReaderTopBar(
+                title: book.displayTitle,
+                subtitle: chapters.count > 1 && chapters.indices.contains(chapterIndex)
+                    ? chapters[chapterIndex].title : nil,
+                onBack: { dismiss() },
+                onTitleTap: nil
+            ) {
+                EmptyView()
+            }
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    @ViewBuilder
+    private var bottomChrome: some View {
+        if menuVisible, !showSettingsPanel, !isLoading, errorMessage == nil {
+            ReaderBottomBar(header: { EmptyView() }, slider: progressSlider) {
+                ReaderBarButton(title: "目录", systemImage: "list.bullet") {
+                    menuVisible = false
+                    showChapterList = true
+                }
+                .disabled(chapters.count <= 1)
+                ReaderBarButton(title: "设置", systemImage: "gearshape") {
+                    menuVisible = false
+                    showSettingsPanel = true
+                }
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    /// 多话：按话滑动（上一话 / 下一话）；单话：按页滑动
+    private var progressSlider: ReaderChapterSlider? {
+        if chapters.count > 1 {
+            return ReaderChapterSlider(
+                index: chapterIndex, count: chapters.count,
+                previousLabel: "上一话", nextLabel: "下一话", unit: "话",
+                titleFor: { chapters.indices.contains($0) ? chapters[$0].title : "" },
+                onPrevious: { jump(to: chapterIndex - 1) },
+                onNext: { jump(to: chapterIndex + 1) },
+                onCommit: { jump(to: $0) }
+            )
+        }
+        guard pages.count > 1 else { return nil }
+        let current = min(scrolledPage ?? 0, pages.count - 1)
+        return ReaderChapterSlider(
+            index: current, count: pages.count,
+            previousLabel: "上一页", nextLabel: "下一页", unit: "页",
+            titleFor: { _ in "" },
+            onPrevious: { scrolledPage = max(current - 1, 0) },
+            onNext: { scrolledPage = min(current + 1, pages.count - 1) },
+            onCommit: { scrolledPage = $0 }
+        )
     }
 
     // MARK: 页面
@@ -96,7 +170,7 @@ struct ComicArchiveReaderView: View {
                                                  width: width,
                                                  scale: displayScale)
                                 .contentShape(Rectangle())
-                                .onTapGesture { chromeHidden.toggle() }
+                                .onTapGesture { toggleMenu() }
                         }
                     }
                     chapterFooter
@@ -107,7 +181,8 @@ struct ComicArchiveReaderView: View {
             .scrollPosition(id: $scrolledPage, anchor: .top)
             .id(chapterIndex)
             .overlay(alignment: .bottomTrailing) {
-                if !chromeHidden, !pages.isEmpty {
+                // 菜单收起时常显页码（菜单打开时底栏有滑杆）
+                if !menuVisible, !pages.isEmpty {
                     Text("\(min((scrolledPage ?? 0) + 1, pages.count)) / \(pages.count)")
                         .font(.caption.monospacedDigit())
                         .padding(.horizontal, 10)
