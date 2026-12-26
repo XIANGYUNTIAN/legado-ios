@@ -68,7 +68,7 @@ struct BookshelfView: View {
                                     onCancel: { }
                                 )
                             } label: {
-                                Label("本地导入书籍（TXT/EPUB/PDF/DOCX/MOBI/AZW3）", systemImage: "square.and.arrow.down.on.square")
+                                Label("本地导入书籍（TXT/EPUB/PDF/DOCX/MOBI/AZW3/CBZ 漫画）", systemImage: "square.and.arrow.down.on.square")
                             }
                             Button {
                                 showURLSheet = true
@@ -384,7 +384,7 @@ struct BookshelfView: View {
                     .foregroundStyle(.secondary)
             }
             // 单本导出 TXT（有本地文件且非 .doc 时可导）
-            if bookStore.fileURL(for: book) != nil && book.format != .doc {
+            if bookStore.fileURL(for: book) != nil && book.format.isTextExportable {
                 Button {
                     exportSingle(book)
                 } label: {
@@ -457,7 +457,7 @@ struct BookshelfView: View {
     private func exportSelected() {
         let selected = bookStore.books.filter { selection.contains($0.id) }
         let localItems = selected.compactMap { book -> (Book, URL)? in
-            if book.format == .doc { return nil }
+            if !book.format.isTextExportable { return nil }
             if let url = bookStore.fileURL(for: book) { return (book, url) }
             return nil
         }
@@ -512,6 +512,28 @@ struct BookshelfView: View {
 
     /// asCopy 模式给出的 URL 指向系统拷贝到本地临时目录的文件，可直接读
     private func handlePickedURL(_ url: URL) {
+        let ext = url.pathExtension.lowercased()
+        if ext == "cbz" || ext == "zip" {
+            // 漫画包可能几百 MB：不整文件读进内存，直接拷贝 + 按需读条目
+            Task {
+                let isComic = await Task.detached { BookStore.shouldImportAsComic(url) }.value
+                if isComic {
+                    do {
+                        let book = try await bookStore.importComicArchive(at: url)
+                        showMessage("已导入漫画：《\(book.title)》（\(book.totalChapterCount ?? 1) 话）", false)
+                    } catch {
+                        showMessage("漫画导入失败：\(error.localizedDescription)", true)
+                    }
+                } else {
+                    readAndImport(url)
+                }
+            }
+            return
+        }
+        readAndImport(url)
+    }
+
+    private func readAndImport(_ url: URL) {
         do {
             let data = try Data(contentsOf: url)
             handlePickedData(

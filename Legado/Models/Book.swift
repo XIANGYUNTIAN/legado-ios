@@ -9,6 +9,11 @@ enum BookFormat: String, Codable, CaseIterable {
     case mobi
     case azw3
     case doc
+    /// 本地漫画包（.cbz / 含图片的 .zip），走 ComicArchiveReaderView，不做文本解析
+    case cbz
+
+    /// 是否能导出为 TXT（.doc 二进制与图片漫画包不行）
+    var isTextExportable: Bool { self != .doc && self != .cbz }
 }
 
 /// 换源记录：切换前的书源信息，用于「切回原书源」（撤销）。

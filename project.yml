@@ -11,6 +11,10 @@ packages:
   VLCKit:
     url: https://github.com/rsalesas/VLCKit.git
     from: 3.6.6
+  # 本地 CBZ/ZIP 漫画包：按需读条目，不整包读进内存（MIT）
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.20
 targets:
   Legado:
     type: application
@@ -21,12 +25,13 @@ targets:
     dependencies:
       - package: SwiftSoup
       - package: VLCKit
+      - package: ZIPFoundation
     info:
       path: Legado/Info.plist
       properties:
         CFBundleDisplayName: 阅读（果）
         CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "22"
+        CFBundleVersion: "23"
         LSRequiresIPhoneOS: true
         NSCameraUsageDescription: 用于扫描书源二维码
         # 【重要】只能保留 NSAllowsArbitraryLoads 一个键。
@@ -37,6 +42,27 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         UILaunchScreen: {}
+        # 文件 App / 其他应用「共享 → 阅读」打开漫画包；系统拷贝到 Documents/Inbox 后走 onOpenURL
+        LSSupportsOpeningDocumentsInPlace: false
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Comic Book Archive
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.legado.cbz
+              - public.zip-archive
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.legado.cbz
+            UTTypeDescription: Comic Book Archive (CBZ)
+            UTTypeConformsTo:
+              - public.zip-archive
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - cbz
+              public.mime-type:
+                - application/vnd.comicbook+zip
+                - application/x-cbz
         # 听书：锁屏 / 切后台继续朗读
         UIBackgroundModes:
           - audio

@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import UIKit
 
 /// 书籍导入/下载时的错误，便于在界面给出可读提示
 enum BookImportError: LocalizedError {
@@ -13,7 +14,7 @@ enum BookImportError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "链接格式不正确（需 http(s) 链接）"
-        case .invalidFormat(let ext): return "不支持的格式：.\(ext)（支持 TXT / EPUB / PDF / DOCX / MOBI / AZW3 / DOC）"
+        case .invalidFormat(let ext): return "不支持的格式：.\(ext)（支持 TXT / EPUB / PDF / DOCX / MOBI / AZW3 / DOC / CBZ）"
         case .badStatus(let code): return "服务器返回 HTTP \(code)"
         case .emptyContent: return "文件内容为空"
         case .encodingFailed: return "文本解码失败（非 UTF-8 / GB18030）"
@@ -92,6 +93,59 @@ final class BookStore: ObservableObject {
             ext: ext,
             remoteURL: nil
         )
+    }
+
+    /// 导入本地漫画包（.cbz / 含图片的 .zip）。
+    /// 与 importBookData 不同：不把整个文件读进内存——直接拷贝文件，再用 ZIPFoundation
+    /// 只读中央目录校验（加密 / 损坏 / 无图片会给出明确错误并删掉拷贝）。
+    /// - removeSource: 来源是系统交给我们的临时拷贝（Open In 的 Inbox）时，导入后删掉。
+    func importComicArchive(at source: URL, suggestedName: String? = nil, removeSource: Bool = false) async throws -> Book {
+        let secured = source.startAccessingSecurityScopedResource()
+        defer { if secured { source.stopAccessingSecurityScopedResource() } }
+
+        let baseName = (suggestedName?.isEmpty == false ? suggestedName! : source.deletingPathExtension().lastPathComponent)
+        let safeName = baseName.filter { !$0.isWhitespace && $0 != "/" && $0 != ":" && $0 != "\\" }
+        let fileName = "\(safeName.isEmpty ? "comic" : safeName)_\(String(UUID().uuidString.prefix(8))).cbz"
+        let dest = booksDir.appendingPathComponent(fileName)
+        try FileManager.default.copyItem(at: source, to: dest)
+        if removeSource { try? FileManager.default.removeItem(at: source) }
+
+        let info: (chapters: [ComicChapterGroup], metadata: ComicArchiveMetadata, cover: UIImage?)
+        do {
+            info = try await ComicArchiveStore.shared.inspect(url: dest, fallbackTitle: baseName)
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            throw error
+        }
+
+        let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value
+        let metaTitle = [info.metadata.series, info.metadata.title]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        var book = Book(
+            id: UUID().uuidString,
+            title: metaTitle ?? baseName,
+            author: info.metadata.author ?? "未知",
+            format: .cbz,
+            fileRelativePath: "Books/\(fileName)",
+            remoteURL: nil,
+            addedAt: Date(),
+            fileSize: size
+        )
+        book.totalChapterCount = info.chapters.count
+        if let cover = info.cover { CoverService.shared.setCover(cover, for: book.id) }
+        books.append(book)
+        persist()
+        return book
+    }
+
+    /// 是否按漫画包导入：.cbz 一律是；.zip 只有里面有图片才是（否则仍走旧的 EPUB/DOCX 嗅探）
+    nonisolated static func shouldImportAsComic(_ url: URL) -> Bool {
+        switch url.pathExtension.lowercased() {
+        case "cbz": return true
+        case "zip": return ComicArchive.looksLikeComicArchive(url: url)
+        default: return false
+        }
     }
 
     /// 从远程书籍链接下载并导入（解析、下载、入库）
