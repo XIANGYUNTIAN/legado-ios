@@ -35,6 +35,9 @@ jobs:
       - name: Logic tests (listening follow policy)
         run: bash tools/listening_follow_harness/run.sh
 
+      - name: Logic tests (comic archive sort / filter / chapters)
+        run: bash tools/comic_archive_harness/run.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

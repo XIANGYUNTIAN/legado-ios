@@ -17,7 +17,7 @@ struct BookDetailView: View {
 
     /// 可导出：有本地文件（且非 .doc）
     private var canExport: Bool {
-        bookStore.fileURL(for: book) != nil && book.format != .doc
+        bookStore.fileURL(for: book) != nil && book.format.isTextExportable
     }
 
     var body: some View {

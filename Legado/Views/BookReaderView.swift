@@ -293,6 +293,10 @@ struct BookReaderView: View {
     }
 
     var body: some View {
+        // 本地漫画包（CBZ / ZIP）：独立图片阅读器，按需从压缩包读页，不走文本引擎
+        if book.format == .cbz {
+            return AnyView(ComicArchiveReaderView(book: book))
+        }
         // 视频书源：整页走独立视频阅读器，不触碰文本引擎
         // （文本阅读器对 ruleContent 结果一律走文本清洗，会把播放地址当正文）
         // isVideoLike 同时覆盖缺失 bookSourceType 的第三方视频站书源。

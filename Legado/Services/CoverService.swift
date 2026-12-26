@@ -50,6 +50,20 @@ final class CoverService {
     // MARK: - 解析顺序
 
     private func fetchOrGenerate(_ book: Book, diskPath: URL) async -> (UIImage?, String?) {
+        // 本地漫画包：用第一页做封面，不去豆瓣搜（漫画名搜到的多半是小说）
+        if book.format == .cbz, let rel = book.fileRelativePath {
+            let url = coversDir.deletingLastPathComponent().appendingPathComponent(rel)
+            if let first = try? await ComicArchiveStore.shared.chapters(at: url, fallbackTitle: book.displayTitle).first?.entries.first,
+               let img = try? await ComicArchiveStore.shared.pageImage(url: url, fallbackTitle: book.displayTitle,
+                                                                      entry: first, targetPixelWidth: 480) {
+                save(img, to: diskPath)
+                inMemory[book.id] = img
+                return (img, nil)
+            }
+            let gen = Self.generateCover(title: book.displayTitle, author: book.author)
+            inMemory[book.id] = gen
+            return (gen, nil)
+        }
         // 3. 已有远程地址：直接下载
         if let remote = book.coverRemoteURL, let url = URL(string: remote), let img = await download(url) {
             save(img, to: diskPath)
@@ -152,6 +166,12 @@ final class CoverService {
     }
 
     // MARK: - 缓存工具
+
+    /// 导入时已拿到的封面（如漫画包首页）直接落盘，书架无需再解析
+    func setCover(_ image: UIImage, for bookID: String) {
+        save(image, to: cachePath(for: bookID))
+        inMemory[bookID] = image
+    }
 
     private func cachePath(for id: String) -> URL {
         coversDir.appendingPathComponent("\(id).png")

@@ -51,6 +51,9 @@ struct LocalBookReader {
             return try mobiChapters(at: url, title: title)
         case .doc:
             throw LocalBookError.unsupportedDoc
+        case .cbz:
+            // 漫画包由 ComicArchiveReaderView 按需读图，不经文本链路
+            throw LocalBookError.parseFailed("漫画包是图片，不能按文本解析 / 导出")
         }
     }
 
