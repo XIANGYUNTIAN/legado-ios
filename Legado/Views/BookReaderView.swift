@@ -477,12 +477,6 @@ struct BookReaderView: View {
             .onReceive(Self.replaceRulesChanged) { _ in reapplyReplaceRules() }
             // 退出阅读器：取消在跑的下载（审计 #22）
             .onDisappear { downloadTask?.cancel() }
-            .onChange(of: chapters.count) { _, count in
-                if pendingOpenDownload, count > 0 {
-                    pendingOpenDownload = false
-                    showDownload = true
-                }
-            }
             .onAppear {
                 if !countedVisible {
                     countedVisible = true
@@ -1773,6 +1767,11 @@ struct BookReaderView: View {
                     attachToListening()
                     // 目录正常：记下当前章标题与章节数（换源时按章节名对齐进度）
                     if !tocDegraded { recordProgress(savedIndex) }
+                    // 书架长按「缓存 / 下载」进入：目录就绪后弹下载面板（一次性）
+                    if pendingOpenDownload, !result.isEmpty {
+                        pendingOpenDownload = false
+                        showDownload = true
+                    }
                     scrollToTopTrigger += 1
                     furthestTopOffset = 0
                     suppressTopSentinel = false
