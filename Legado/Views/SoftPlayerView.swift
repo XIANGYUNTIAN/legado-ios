@@ -8,6 +8,8 @@ import VLCKit
 struct SoftPlayerView: UIViewRepresentable {
     let url: URL
     let headers: [String: String]
+    /// 播放倍速（libVLC 支持变速不变调）
+    var rate: Float = 1
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
@@ -18,6 +20,7 @@ struct SoftPlayerView: UIViewRepresentable {
         context.coordinator.player = player
         context.coordinator.currentURL = url
         player.play()
+        if rate != 1 { player.rate = rate }
         return container
     }
 
@@ -29,6 +32,7 @@ struct SoftPlayerView: UIViewRepresentable {
             player.play()
             context.coordinator.currentURL = url
         }
+        if abs(player.rate - rate) > 0.01 { player.rate = rate }
     }
 
     func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {

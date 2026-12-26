@@ -107,4 +107,44 @@ final class CoreTextPageView: UIView {
         let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, attr.length), path, nil)
         CTFrameDraw(frame, ctx)
     }
+
+    /// 点按位置（视图坐标，y 向下）→ 本页切片内的字符下标（UTF-16）。长按段落朗读 / 加书签用。
+    /// 与 draw 用同一内容区与排版，命中最近的一行；不在任何行内时返回 nil。
+    func characterIndex(at point: CGPoint) -> Int? {
+        guard let attr = attrString, attr.length > 0 else { return nil }
+        let contentRect = CGRect(
+            x: contentInsets.left,
+            y: contentInsets.bottom,
+            width: bounds.width - contentInsets.left - contentInsets.right,
+            height: bounds.height - contentInsets.top - contentInsets.bottom
+        )
+        guard contentRect.width > 0, contentRect.height > 0 else { return nil }
+        let path = CGPath(rect: contentRect, transform: nil)
+        let framesetter = CTFramesetterCreateWithAttributedString(attr)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, attr.length), path, nil)
+        guard let lines = CTFrameGetLines(frame) as? [CTLine], !lines.isEmpty else { return nil }
+        var origins = [CGPoint](repeating: .zero, count: lines.count)
+        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), &origins)
+        // Core Text 坐标：原点在左下，行原点相对 path 包围盒
+        let flippedY = bounds.height - point.y
+        var best = 0
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for (i, origin) in origins.enumerated() {
+            let baseline = contentRect.minY + origin.y
+            var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+            _ = CTLineGetTypographicBounds(lines[i], &ascent, &descent, &leading)
+            let top = baseline + ascent
+            let bottom = baseline - descent
+            let distance: CGFloat = flippedY > top ? flippedY - top : (flippedY < bottom ? bottom - flippedY : 0)
+            if distance < bestDistance {
+                bestDistance = distance
+                best = i
+            }
+        }
+        let line = lines[best]
+        let x = point.x - contentRect.minX - origins[best].x
+        let index = CTLineGetStringIndexForPosition(line, CGPoint(x: x, y: 0))
+        guard index != kCFNotFound else { return nil }
+        return min(max(index, 0), attr.length - 1)
+    }
 }
