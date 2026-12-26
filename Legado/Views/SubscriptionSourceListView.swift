@@ -1,8 +1,16 @@
 import SwiftUI
 import Foundation
 
-/// 订阅源管理：扫码 / 网址导入 / 本地导入 / 本地导出 / 批量删除
+/// 「订阅」标签页入口：保留原类型名供 ContentView 引用（不改 ContentView），
+/// 内容改为订阅源宫格（看内容）；管理页移到宫格右上 ⋯ › 订阅源管理。
 struct SubscriptionSourceListView: View {
+    var body: some View {
+        SubscriptionHomeView()
+    }
+}
+
+/// 订阅源管理：扫码 / 网址导入 / 本地导入 / 本地导出 / 批量删除
+struct SubscriptionSourceManageView: View {
     @EnvironmentObject private var store: SubscriptionSourceStore
     @State private var showImport = false
     @State private var showScan = false

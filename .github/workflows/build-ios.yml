@@ -38,6 +38,9 @@ jobs:
       - name: Logic tests (comic archive sort / filter / chapters)
         run: bash tools/comic_archive_harness/run.sh
 
+      - name: Logic tests (search merge / history / source groups)
+        run: bash tools/search_merge_harness/run.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
