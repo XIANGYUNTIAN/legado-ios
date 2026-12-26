@@ -274,13 +274,88 @@ final class BookStore: ObservableObject {
         persist()
     }
 
-    /// 持久化阅读进度（章节下标 + 时间），供阅读器跨会话恢复
-    func updateProgress(bookID: String, chapterIndex: Int) {
+    /// 持久化阅读进度（章节下标 + 时间），供阅读器跨会话恢复。
+    /// chapterTitle / totalChapters 供换源时按章节名对齐进度（可不传，保持原值）。
+    func updateProgress(bookID: String, chapterIndex: Int,
+                        chapterTitle: String? = nil, totalChapters: Int? = nil) {
         guard let i = books.firstIndex(where: { $0.id == bookID }) else { return }
-        guard books[i].lastChapterIndex != chapterIndex else { return }
-        books[i].lastChapterIndex = chapterIndex
-        books[i].lastReadAt = Date()
-        persistDebounced()
+        var changed = false
+        if books[i].lastChapterIndex != chapterIndex {
+            books[i].lastChapterIndex = chapterIndex
+            books[i].lastReadAt = Date()
+            changed = true
+        }
+        if let chapterTitle, !chapterTitle.isEmpty, books[i].lastChapterTitle != chapterTitle {
+            books[i].lastChapterTitle = chapterTitle
+            changed = true
+        }
+        if let totalChapters, totalChapters > 0, books[i].totalChapterCount != totalChapters {
+            books[i].totalChapterCount = totalChapters
+            changed = true
+        }
+        if changed { persistDebounced() }
+    }
+
+    func book(id: String) -> Book? {
+        books.first { $0.id == id }
+    }
+
+    // MARK: - 换源
+
+    /// 落盘换源结果：同一本书（同 id）换书源 / bookUrl / 进度，记录原书源供撤销。
+    /// 分页位置：按标题确认到同一章时保留章内偏移，否则从章首开始。
+    /// 书不在书架（从搜索直接打开阅读）时只返回新 Book，不入架。
+    @discardableResult
+    func applySourceSwitch(_ prepared: PreparedSourceSwitch) -> Book {
+        var next = prepared.book
+        let bookID = next.id
+        let oldOffset = next.sourceSwitch.flatMap { rec in
+            rec.pageOffset ?? PagePositionStore.shared.offset(bookId: bookID, chapter: rec.chapterIndex)
+        }
+        if next.sourceSwitch?.pageOffset == nil { next.sourceSwitch?.pageOffset = oldOffset }
+        let keepOffset = prepared.alignment.method == .exact ? (oldOffset ?? 0) : 0
+        PagePositionStore.shared.save(bookId: next.id, chapter: next.lastChapterIndex, offset: keepOffset)
+        if let i = books.firstIndex(where: { $0.id == next.id }) {
+            // 期间封面等可能被回填过：以书架上的最新值为底
+            next.coverRemoteURL = books[i].coverRemoteURL ?? next.coverRemoteURL
+            books[i] = next
+            persist()
+        }
+        return next
+    }
+
+    /// 切回上一个书源（撤销换源）。返回切回后的 Book；没有换源记录返回 nil。
+    /// 切回后记录反向保存，可再次切换回来；撤销的是自动切源时，该书不再自动切源。
+    @discardableResult
+    func revertSourceSwitch(_ current: Book) -> Book? {
+        // 以调用方的快照为准（阅读器里的进度比书架防抖落盘的更新）
+        let base = current
+        guard let rec = base.sourceSwitch,
+              let sid = rec.sourceId, !sid.isEmpty,
+              let url = rec.bookUrl, !url.isEmpty else { return nil }
+        var next = base
+        next.sourceId = sid
+        next.bookUrl = url
+        next.remoteURL = url
+        next.originName = rec.originName
+        next.lastChapterIndex = rec.chapterIndex
+        next.lastChapterTitle = rec.chapterTitle
+        next.totalChapterCount = rec.totalChapterCount
+        next.lastReadAt = Date()
+        next.sourceSwitch = SourceSwitchRecord(
+            sourceId: base.sourceId, bookUrl: base.bookUrl, originName: base.originName,
+            chapterIndex: base.lastChapterIndex, chapterTitle: base.lastChapterTitle,
+            totalChapterCount: base.totalChapterCount,
+            pageOffset: PagePositionStore.shared.offset(bookId: base.id, chapter: base.lastChapterIndex),
+            automatic: false
+        )
+        if rec.automatic { next.autoSwitchOptOut = true }
+        PagePositionStore.shared.save(bookId: next.id, chapter: rec.chapterIndex, offset: rec.pageOffset ?? 0)
+        if let i = books.firstIndex(where: { $0.id == next.id }) {
+            books[i] = next
+            persist()
+        }
+        return next
     }
 
     /// 回填封面远程地址（封面服务抓到网络封面后调用），便于下次直接复用、离线缓存

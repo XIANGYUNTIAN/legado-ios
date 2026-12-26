@@ -128,7 +128,12 @@ extension Array {
 /// 连续阅读：正文按「已加载章节段」渲染，滚动到底部自动衔接下一章、
 /// 滚动到顶部自动衔接上一章（插入后保持视口），无需手动点章节按钮。
 struct BookReaderView: View {
-    let book: Book
+    /// 当前阅读的书。@State：换源 / 切回原书源会替换 sourceId、bookUrl 与进度，阅读器原地刷新。
+    @State private var book: Book
+
+    init(book: Book) {
+        _book = State(initialValue: book)
+    }
 
     @EnvironmentObject private var sourceStore: BookSourceStore
     @EnvironmentObject private var bookStore: BookStore
@@ -237,6 +242,19 @@ struct BookReaderView: View {
     /// 第三方视频站书源常缺该字段，仅靠书源元数据会永远进不了播放器。
     @State private var forceVideoPlayback = false
 
+    // MARK: 换源
+    @State private var showSourceSwitch = false
+    /// 换源 / 自动切源后的非阻塞提示（带「撤销」）
+    @State private var switchBanner: SourceSwitchBanner? = nil
+    /// 本次打开阅读器是否已尝试过自动切源（每次会话最多一次，避免来回切）
+    @State private var autoSwitchTried = false
+    /// 加载提示文案（自动切源时显示进度）
+    @State private var loadingText = "正在加载…"
+    /// 目录加载失败、已降级为「单章」：此时不记录章节标题 / 章节数，也不覆盖已保存的章节下标
+    @State private var tocDegraded = false
+    /// 切回原书源后待对齐的进度（切换期间在新书源读到的章节）
+    @State private var pendingRealign: ChapterProgressHint? = nil
+
     /// 连续加载的章节段上限，防止超长阅读会话内存无限增长
     private let maxSegments = 25
 
@@ -278,7 +296,9 @@ struct BookReaderView: View {
         NavigationStack {
             Group {
                 if isLoading {
-                    ProgressView("正在加载…")
+                    ProgressView(loadingText)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let error = errorMessage {
                     VStack(spacing: 18) {
@@ -288,9 +308,15 @@ struct BookReaderView: View {
                             Text(error)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        Button("重试") { load() }
-                            .buttonStyle(.borderedProminent)
-                            .padding(.bottom, 40)
+                        HStack(spacing: 12) {
+                            Button("重试") { load() }
+                                .buttonStyle(.borderedProminent)
+                            if canSwitchSource {
+                                Button("换源") { showSourceSwitch = true }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                        .padding(.bottom, 40)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if !comicPages.isEmpty {
@@ -337,6 +363,16 @@ struct BookReaderView: View {
                     }
                 }
             }
+            .overlay(alignment: .top) { sourceSwitchBannerView }
+            .sheet(isPresented: $showSourceSwitch) {
+                SourceSwitchView(book: progressSnapshot(), pageOffset: lastPageOffset) { prepared in
+                    Task { @MainActor in
+                        let switched = await adoptSourceSwitch(prepared, automatic: false)
+                        load(preloaded: switched)
+                    }
+                }
+                .environmentObject(sourceStore)
+            }
             .sheet(isPresented: $showChapterList) { chapterListSheet }
             // 关闭下载面板（取消 / 下滑）即取消在跑的下载（审计 #22）
             .sheet(isPresented: $showDownload, onDismiss: { cancelDownload() }) { downloadSheet }
@@ -357,6 +393,27 @@ struct BookReaderView: View {
                         dismiss()   // 阅读位置由 .onDisappear 统一保存
                     } label: {
                         Label("返回", systemImage: "chevron.left")
+                    }
+                }
+                if canSwitchSource {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Menu {
+                            Button {
+                                showSourceSwitch = true
+                            } label: {
+                                Label("换源", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            if let rec = book.sourceSwitch, rec.sourceId?.isEmpty == false {
+                                Button {
+                                    revertSourceSwitch()
+                                } label: {
+                                    Label("切回原书源「\(rec.originName ?? "上一个书源")」",
+                                          systemImage: "arrow.uturn.backward")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
                     }
                 }
             }
@@ -648,7 +705,7 @@ struct BookReaderView: View {
         guard chapters.indices.contains(chapterIdx) else { return }
         currentIndex = chapterIdx
         lastPageOffset = offset
-        bookStore.updateProgress(bookID: book.id, chapterIndex: chapterIdx)
+        recordProgress(chapterIdx)
         // 页位置持久化：下次进入回到退出前页面
         PagePositionStore.shared.save(bookId: book.id, chapter: chapterIdx, offset: offset)
         // 预取相邻两章正文（缓存命中即跳过，仅在缺失时抓取）
@@ -1091,7 +1148,7 @@ struct BookReaderView: View {
                 restorePageOffset = nil
             }
             currentIndex = index
-            bookStore.updateProgress(bookID: book.id, chapterIndex: index)
+            recordProgress(index)
             let ch = chapters[index]
             if ch.text == nil, !ch.isImagePage, chapterTexts[index] == nil {
                 Task { _ = await ensureChapterText(index) }
@@ -1140,7 +1197,7 @@ struct BookReaderView: View {
         furthestTopOffset = 0
         suppressTopSentinel = false
         rearmSentinels()
-        bookStore.updateProgress(bookID: book.id, chapterIndex: index)
+        recordProgress(index)
     }
 
     /// 滚动模式阅读进度（审计 #9）：以视口顶部下方一点为探测线，找到探测线所在的章节段，
@@ -1186,7 +1243,7 @@ struct BookReaderView: View {
 
         if chapterIdx != currentIndex {
             currentIndex = chapterIdx
-            bookStore.updateProgress(bookID: book.id, chapterIndex: chapterIdx)
+            recordProgress(chapterIdx)
             lastPageOffset = offset
             restorePageOffset = offset
             tracker.lastSavedOffset = offset
@@ -1404,18 +1461,37 @@ struct BookReaderView: View {
 
     // MARK: - 加载入口
 
-    private func load() {
+    /// - Parameter preloaded: 换源时已拉好的新目录（不再重复抓取）
+    private func load(preloaded: [ReaderChapter]? = nil) {
         isLoading = true
         errorMessage = nil
+        loadingText = "正在加载…"
         Task { @MainActor in
             do {
                 let result: [ReaderChapter]
-                if book.supportsRuleReading {
-                    result = try await fetchRuleChapters()
+                if let preloaded {
+                    tocDegraded = false
+                    result = preloaded
+                } else if book.supportsRuleReading {
+                    result = try await fetchRuleChaptersWithRecovery()
                 } else if let url = bookStore.fileURL(for: book) {
+                    tocDegraded = false
                     result = try await fetchLocalChapters(at: url)
                 } else {
                     throw RuleError.emptyResult
+                }
+                // 切回原书源：把切换期间在另一书源读到的章节按标题对齐回来（确认到同一章才采用）
+                if let hint = pendingRealign {
+                    pendingRealign = nil
+                    if !tocDegraded, !result.isEmpty {
+                        let aligned = ChapterTitleMatcher.align(
+                            oldTitle: hint.title, oldIndex: hint.index, oldTotal: hint.total,
+                            newTitles: result.map { $0.rawTitle ?? $0.title },
+                            isVolume: result.map(\.isVolume))
+                        if aligned.confirmed, aligned.index != book.lastChapterIndex {
+                            book.lastChapterIndex = aligned.index
+                        }
+                    }
                 }
                 // 恢复上次阅读进度（越界时回退到首章）
                 let savedIndex = min(max(book.lastChapterIndex, 0), max(result.count - 1, 0))
@@ -1454,6 +1530,8 @@ struct BookReaderView: View {
                         isLoadingMore = true
                     }
                     isLoading = false
+                    // 目录正常：记下当前章标题与章节数（换源时按章节名对齐进度）
+                    if !tocDegraded { recordProgress(savedIndex) }
                     scrollToTopTrigger += 1
                     furthestTopOffset = 0
                     suppressTopSentinel = false
@@ -1475,6 +1553,196 @@ struct BookReaderView: View {
                 await MainActor.run {
                     errorMessage = error.localizedDescription
                     isLoading = false
+                }
+            }
+        }
+    }
+
+    // MARK: - 换源
+
+    /// 网络书（有书源）才能换源；本地书没有书源可换
+    private var canSwitchSource: Bool {
+        !(book.sourceId?.isEmpty ?? true) && book.bookUrl?.isEmpty == false
+    }
+
+    /// 当前阅读进度快照（换源以此对齐）。目录降级为单章时进度不可信，改用书架上保存的进度。
+    @MainActor
+    private func progressSnapshot() -> Book {
+        var snap = book
+        if !tocDegraded, let ch = chapters[safe: currentIndex] {
+            snap.lastChapterIndex = currentIndex
+            snap.lastChapterTitle = ch.rawTitle ?? ch.title
+            snap.totalChapterCount = chapters.count
+        } else if let stored = bookStore.book(id: book.id) {
+            snap.lastChapterIndex = stored.lastChapterIndex
+            snap.lastChapterTitle = stored.lastChapterTitle
+            snap.totalChapterCount = stored.totalChapterCount
+        }
+        return snap
+    }
+
+    /// 写阅读进度（下标 + 章节原始标题 + 章节数）。目录降级时不写，避免把真实进度覆盖成第 0 章。
+    @MainActor
+    private func recordProgress(_ index: Int) {
+        guard !(book.supportsRuleReading && tocDegraded) else { return }
+        if book.supportsRuleReading, let ch = chapters[safe: index] {
+            bookStore.updateProgress(bookID: book.id, chapterIndex: index,
+                                     chapterTitle: ch.rawTitle ?? ch.title,
+                                     totalChapters: chapters.count)
+        } else {
+            bookStore.updateProgress(bookID: book.id, chapterIndex: index)
+        }
+    }
+
+    /// 规则阅读目录 + 失效书源自动切源。
+    /// 触发条件：书源被删除 / 被禁用，或目录加载失败且判定为书源自身失效（离线 / 代理类网络错误不算）。
+    /// 找不到可用替代时维持原行为：被禁用的书源照常读，被删除的报错（错误页可手动「换源」）。
+    @MainActor
+    private func fetchRuleChaptersWithRecovery() async throws -> [ReaderChapter] {
+        let source = matchedSource()
+        if source == nil || source?.enabled == false {
+            let reason = source == nil ? "原书源已删除" : "原书源已被禁用"
+            if let switched = await attemptAutoSourceSwitch(reason: reason, current: source) {
+                return switched
+            }
+            if source == nil {
+                tocDegraded = true
+                throw RuleError.unsupportedMode("书源不存在或已删除，可点「换源」改用其它书源继续阅读")
+            }
+        }
+        let fetched = try await fetchRuleChapters()
+        if let tocError = fetched.tocError, let source, canAutoSwitch(source),
+           await SourceSwitchService.shouldAutoSwitch(after: tocError, source: source) {
+            if let switched = await attemptAutoSourceSwitch(reason: "原书源目录加载失败", current: source) {
+                return switched
+            }
+        }
+        tocDegraded = fetched.tocError != nil
+        return fetched.chapters
+    }
+
+    private func canAutoSwitch(_ source: BookSource?) -> Bool {
+        guard !autoSwitchTried, !book.autoSwitchOptOut else { return false }
+        if let source {
+            let kind = SourceSwitchService.kind(of: source)
+            if kind == .video || kind == .audio { return false }
+        }
+        return true
+    }
+
+    /// 后台寻找同名同作者的健康书源并切换；成功返回新目录，失败返回 nil（每次会话最多尝试一次）
+    @MainActor
+    private func attemptAutoSourceSwitch(reason: String, current: BookSource?) async -> [ReaderChapter]? {
+        guard canAutoSwitch(current) else { return nil }
+        autoSwitchTried = true
+        loadingText = "\(reason)\n正在自动寻找可用书源…"
+        let snapshot = progressSnapshot()
+        let offset = PagePositionStore.shared.offset(bookId: book.id, chapter: snapshot.lastChapterIndex)
+        let prepared = await SourceSwitchService.recover(
+            book: snapshot, sources: sourceStore.sources, current: current,
+            shelf: bookStore.books, pageOffset: offset
+        ) { done, total in
+            loadingText = "\(reason)\n正在自动换源（\(done)/\(total) 个书源）…"
+        }
+        guard let prepared else {
+            loadingText = "正在加载…"
+            return nil
+        }
+        return await adoptSourceSwitch(prepared, automatic: true, reason: reason)
+    }
+
+    /// 落盘换源结果并重置阅读器内与旧书源相关的状态，返回新目录（交给 load(preloaded:) 展示）
+    @MainActor
+    private func adoptSourceSwitch(_ prepared: PreparedSourceSwitch, automatic: Bool,
+                                   reason: String? = nil) async -> [ReaderChapter] {
+        // 旧书源的朗读 / 下载 / 漫画 / 视频状态全部作废
+        tts.stop()
+        downloadTask?.cancel()
+        comicPages = []
+        comicReferer = nil
+        forceVideoPlayback = false
+        let applied = bookStore.applySourceSwitch(prepared)
+        book = applied
+        loader = nil
+        tocDegraded = false
+        autoSwitchTried = true
+        let name = applied.originName ?? prepared.source.bookSourceName
+        let chapterTitle = prepared.entries[safe: prepared.alignment.index]?.title ?? ""
+        let detail: String
+        switch prepared.alignment.method {
+        case .exact, .pureName, .fuzzy, .number:
+            detail = "已定位到「\(chapterTitle)」"
+        case .ratio, .empty:
+            detail = "未能按章节名确认，按进度比例定位到「\(chapterTitle)」"
+        }
+        switchBanner = SourceSwitchBanner(
+            title: automatic ? "\(reason ?? "原书源失效")，已自动切换到「\(name)」" : "已换源到「\(name)」",
+            detail: detail, automatic: automatic
+        )
+        return await mapTocEntries(prepared.entries, source: prepared.source)
+    }
+
+    /// 切回上一个书源（撤销换源）
+    @MainActor
+    private func revertSourceSwitch() {
+        let snapshot = progressSnapshot()
+        guard let reverted = bookStore.revertSourceSwitch(snapshot) else { return }
+        tts.stop()
+        downloadTask?.cancel()
+        comicPages = []
+        comicReferer = nil
+        forceVideoPlayback = false
+        // 换源期间读到的章节：原书源目录加载后按标题对齐回来
+        pendingRealign = ChapterProgressHint(title: snapshot.lastChapterTitle,
+                                             index: snapshot.lastChapterIndex,
+                                             total: snapshot.totalChapterCount)
+        book = reverted
+        loader = nil
+        // 用户主动撤销：本次不再自动切源
+        autoSwitchTried = true
+        switchBanner = nil
+        load()
+    }
+
+    @ViewBuilder
+    private var sourceSwitchBannerView: some View {
+        if let banner = switchBanner {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: banner.automatic ? "exclamationmark.arrow.triangle.2.circlepath"
+                                                   : "arrow.triangle.2.circlepath")
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(banner.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2)
+                    Text(banner.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                Button("撤销") { revertSourceSwitch() }
+                    .font(.subheadline.weight(.semibold))
+                Button {
+                    switchBanner = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .task(id: banner.id) {
+                // 非阻塞：8 秒后自动收起，「切回原书源」仍可在右上角菜单里找到
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                if switchBanner?.id == banner.id {
+                    withAnimation { switchBanner = nil }
                 }
             }
         }
@@ -1521,7 +1789,7 @@ struct BookReaderView: View {
     /// 目录规则缺失 / 解析失败 / 解析为空时，降级为「单章」而不是抛错卡在错误页：
     /// 漫画、影视、单页书源常见这种形态，书籍详情页本身就能当正文页继续走 ruleContent。
     @MainActor
-    private func fetchRuleChapters() async throws -> [ReaderChapter] {
+    private func fetchRuleChapters() async throws -> (chapters: [ReaderChapter], tocError: Error?) {
         guard let source = matchedSource() else {
             throw RuleError.unsupportedMode("书源不存在或已删除（sourceId=\(book.sourceId ?? "nil")）")
         }
@@ -1538,10 +1806,16 @@ struct BookReaderView: View {
             entries = try await newLoader.loadToc()
         } catch {
             print("[BookReader] 目录抓取失败，降级为单章：\(error.localizedDescription)")
-            return single
+            return (single, error)
         }
-        if entries.isEmpty { return single }
-        // 「作用于章节标题」的替换规则对网络书同样生效（审计 #13）；几千章的标题替换放后台
+        // 书源没有目录规则（漫画 / 影视 / 单页书源常见）：单章是正常形态，不算失败
+        if entries.isEmpty { return (single, nil) }
+        return (await mapTocEntries(entries, source: source), nil)
+    }
+
+    /// 目录项 → 阅读章节（「作用于章节标题」的替换规则对网络书同样生效，审计 #13）
+    private func mapTocEntries(_ entries: [TocEntry], source: BookSource) async -> [ReaderChapter] {
+        // 几千章的标题替换放后台
         let bookName = book.title
         let sourceName = source.bookSourceName
         let sourceUrl = source.bookSourceUrl
@@ -1776,4 +2050,21 @@ struct BookReaderView_Previews: PreviewProvider {
             .environmentObject(BookStore())
             .environmentObject(ReaderSettings.shared)
     }
+}
+
+// MARK: - 换源辅助类型
+
+/// 换源 / 自动切源提示条
+struct SourceSwitchBanner: Identifiable, Equatable {
+    let id = UUID()
+    let title: String
+    let detail: String
+    let automatic: Bool
+}
+
+/// 待对齐的阅读进度（切回原书源时使用）
+struct ChapterProgressHint: Equatable {
+    let title: String?
+    let index: Int
+    let total: Int?
 }

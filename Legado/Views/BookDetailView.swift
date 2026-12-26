@@ -10,6 +10,10 @@ struct BookDetailView: View {
     @State private var showExport = false
     @State private var exportMessage: String? = nil
     @State private var showExportMsg = false
+    @State private var showSourceSwitch = false
+
+    /// 书架上的最新状态（换源后 sourceId / 书源名会变）
+    private var current: Book { bookStore.book(id: book.id) ?? book }
 
     /// 可导出：有本地文件（且非 .doc）
     private var canExport: Bool {
@@ -39,6 +43,26 @@ struct BookDetailView: View {
             }
             if book.supportsRuleReading {
                 LabeledContent("阅读方式", value: "书源规则阅读")
+                if let name = current.originName {
+                    LabeledContent("当前书源", value: name)
+                }
+                Button {
+                    showSourceSwitch = true
+                } label: {
+                    Label("换源", systemImage: "arrow.triangle.2.circlepath")
+                }
+                if let rec = current.sourceSwitch, rec.sourceId?.isEmpty == false {
+                    Button {
+                        bookStore.revertSourceSwitch(current)
+                    } label: {
+                        Label("切回原书源「\(rec.originName ?? "上一个书源")」", systemImage: "arrow.uturn.backward")
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showSourceSwitch) {
+            SourceSwitchView(book: current) { prepared in
+                bookStore.applySourceSwitch(prepared)
             }
         }
         .navigationTitle(book.title)
@@ -76,7 +100,7 @@ struct BookDetailView: View {
             .padding()
         }
         .navigationDestination(isPresented: $showReader) {
-            BookReaderView(book: book)
+            BookReaderView(book: current)
         }
         .sheet(isPresented: $showExport) {
             if let url = exportURL {
