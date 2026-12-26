@@ -58,6 +58,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
     /// 程序翻页（音量键）：令牌变化时按 turnForward 翻一页，行为等同用户手势翻页
     var turnToken: Int = 0
     var turnForward: Bool = true
+    /// 长按正文：回调（章, 页文本坐标偏移）——含标题头，外层换算成正文偏移（点段朗读 / 加书签）
+    var onLongPress: @MainActor (Int, Int) -> Void = { _, _ in }
 
     /// 页内容边距（与 ChapterPaginator 分页 pageSize 的扣除量一致）
     static let pageInsets = UIEdgeInsets(top: 12, left: 20, bottom: 40, right: 20)
@@ -146,6 +148,12 @@ struct PagedReaderView: UIViewControllerRepresentable {
         readerTap.cancelsTouchesInView = false
         readerTap.delegate = context.coordinator
         vc.view.addGestureRecognizer(readerTap)
+        let longPress = UILongPressGestureRecognizer(
+            target: context.coordinator, action: #selector(Coordinator.handleReaderLongPress(_:)))
+        longPress.minimumPressDuration = 0.5
+        longPress.cancelsTouchesInView = false
+        longPress.delegate = context.coordinator
+        vc.view.addGestureRecognizer(longPress)
         context.coordinator.lastTurnToken = turnToken
         // 初始定位：章 + 页（由字符 offset 决定页下标）
         let (chapter, page) = context.coordinator.initialTarget(
@@ -504,6 +512,21 @@ struct PagedReaderView: UIViewControllerRepresentable {
             case .allNext: turnPage(forward: true)
             case .leftRight: turnPage(forward: loc.x >= size.width / 2)
             }
+        }
+
+        /// 长按：命中当前页的字 → 章内页文本偏移，交给外层（菜单打开时不响应）
+        @objc func handleReaderLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, !parent.menuVisible,
+                  let shown = pvc?.viewControllers?.first as? ReaderPageController, !shown.isPlaceholder,
+                  let pageView = shown.view as? CoreTextPageView else { return }
+            let point = gesture.location(in: pageView)
+            guard let local = pageView.characterIndex(at: point) else { return }
+            let c = shown.chapterIndex
+            let ranges = parent.paginator.pages(chapterIndex: c, text: parent.pageText(c))
+            guard ranges.indices.contains(shown.pageIndex) else { return }
+            let offset = ranges[shown.pageIndex].location + local
+            let callback = parent.onLongPress
+            Task { @MainActor in callback(c, offset) }
         }
 
         /// 程序翻一页（点击两侧 / 音量键）：取数据源的相邻页，落地后走与手势翻页相同的回调
