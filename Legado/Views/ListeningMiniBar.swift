@@ -89,11 +89,82 @@ struct ListeningMiniBar: View {
     }
 }
 
+/// 有声书迷你条：离开播放页后继续播放时显示。
+struct AudioMiniBar: View {
+    @ObservedObject var session: AudioSession
+
+    init(session: AudioSession = .shared) {
+        self.session = session
+    }
+
+    var body: some View {
+        if session.showsMiniBar, let book = session.book {
+            HStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    BookCoverView(book: book, size: CGSize(width: 32, height: 44))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(book.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(session.errorMessage ?? session.currentEpisode?.title ?? "")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+
+                Button {
+                    session.togglePlayPause()
+                } label: {
+                    Image(systemName: session.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.title3)
+                        .frame(width: 40, height: 40)
+                }
+                .accessibilityLabel(session.isPlaying ? "暂停" : "播放")
+
+                Button {
+                    session.next()
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.body)
+                        .frame(width: 36, height: 40)
+                }
+                .disabled(session.index + 1 >= session.episodes.count)
+                .accessibilityLabel("下一集")
+
+                Button {
+                    session.stop()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 40)
+                }
+                .accessibilityLabel("停止播放")
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
 extension View {
-    /// 在标签页内容底部（标签栏上方）挂迷你听书条
+    /// 在标签页内容底部（标签栏上方）挂迷你条（听书 / 有声书）
     func listeningMiniBarInset() -> some View {
         safeAreaInset(edge: .bottom, spacing: 0) {
-            ListeningMiniBar()
+            VStack(spacing: 0) {
+                AudioMiniBar()
+                ListeningMiniBar()
+            }
         }
     }
 }

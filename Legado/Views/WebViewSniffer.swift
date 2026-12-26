@@ -32,15 +32,23 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     private var reloaded = false
     private var startedAt = Date()
 
-    private static let sniffScript = """
+    /// 是否把音频（mp3 / m4a / aac / ogg / flac / wav / opus）也算作媒体候选。
+    /// 视频播放器保持 false（否则 mp3 可能抢在 m3u8 前面被当成视频源）；
+    /// 有声书播放器传 true。
+    private var includeAudio = false
+
+    private static func sniffScript(includeAudio: Bool) -> String {
+    let audioExt = includeAudio ? "|mp3|m4a|aac|ogg|flac|wav|opus" : ""
+    let audioHint = includeAudio ? "|audio|music|sound" : ""
+    return """
     (function(){
       if (window.__lgSniffer) return; window.__lgSniffer = true;
       function send(u){ try { window.webkit.messageHandlers.sniffer.postMessage(String(u)); } catch(e){} }
       function abs(u){ try { return new URL(String(u), location.href).href; } catch(e){ return String(u); } }
       function mediaExt(u){
         var l = String(u).toLowerCase();
-        return /\\.(m3u8|mp4|mpd|flv|mkv|webm|mov|m4v)(\\?|#|$)/.test(l)
-            || /(m3u8|\\.mpd|\\.flv|\\/play|media|video|stream|vod)/.test(l);
+        return /\\.(m3u8|mp4|mpd|flv|mkv|webm|mov|m4v\(audioExt))(\\?|#|$)/.test(l)
+            || /(m3u8|\\.mpd|\\.flv|\\/play|media|video|stream|vod\(audioHint))/.test(l);
       }
       function post(u){
         if(!u) return;
@@ -135,11 +143,13 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       setTimeout(forcePlay, 3000); setTimeout(forcePlay, 6000);
     })();
     """
+    }
 
     func sniff(pageURL: URL,
                headers: [String: String]?,
                sourceRegexPattern: String?,
                webJs: String?,
+               includeAudio: Bool = false,
                timeout: TimeInterval = 20,
                completion: @escaping ([URL]) -> Void) {
         // 复用同一实例切集时，先收掉上一轮
@@ -148,6 +158,7 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         self.candidates = []
         self.seen.removeAll()
         self.webJs = webJs
+        self.includeAudio = includeAudio
         self.pageURL = pageURL
         self.reloaded = false
         self.startedAt = Date()
@@ -160,7 +171,7 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         config.websiteDataStore = .default()
         let uc = WKUserContentController()
         uc.add(self, name: "sniffer")
-        let script = WKUserScript(source: WebViewSniffer.sniffScript,
+        let script = WKUserScript(source: WebViewSniffer.sniffScript(includeAudio: includeAudio),
                                   injectionTime: .atDocumentStart,
                                   forMainFrameOnly: false)
         uc.addUserScript(script)
@@ -205,17 +216,20 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     // MARK: - 候选
 
     /// 强候选：明确的媒体清单 / 文件（出现即可提前收尾）
-    private static func isStrong(_ url: URL) -> Bool {
+    private func isStrong(_ url: URL) -> Bool {
         let path = url.path.lowercased()
         if path.hasSuffix(".m3u8") || path.hasSuffix(".mp4") || path.hasSuffix(".flv")
             || path.hasSuffix(".mpd") || path.hasSuffix(".m4v") || path.hasSuffix(".webm") || path.hasSuffix(".mov") {
+            return true
+        }
+        if includeAudio, AudioUrlResolver.audioExtensions.contains(where: { path.hasSuffix($0) }) {
             return true
         }
         return path.contains(".m3u8")
     }
 
     /// 解析器 iframe / 跳转地址里内嵌的直链：`?url=https://….m3u8`、`#https://….mp4`
-    private static func embeddedMedia(in url: URL) -> URL? {
+    private func embeddedMedia(in url: URL) -> URL? {
         var values: [String] = []
         if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
             values += items.compactMap { $0.value }
@@ -236,18 +250,18 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         if text.hasPrefix("lgmaccms:") {
             text = String(text.dropFirst("lgmaccms:".count)).replacingOccurrences(of: "\\/", with: "/")
             if text.hasPrefix("//") { text = "https:" + text }
-            guard let u = URLSanitizer.sanitize(text), Self.isStrong(u) else { return }
+            guard let u = URLSanitizer.sanitize(text), isStrong(u) else { return }
             addCandidate(u)
             return
         }
         // iframe 地址本身是网页（解析器 / 播放器页），只取其中内嵌的直链
         if text.hasPrefix("lgframe:") {
             let frame = String(text.dropFirst("lgframe:".count))
-            if let u = URLSanitizer.sanitize(frame), let inner = Self.embeddedMedia(in: u) { addCandidate(inner) }
+            if let u = URLSanitizer.sanitize(frame), let inner = embeddedMedia(in: u) { addCandidate(inner) }
             return
         }
         guard let u = URLSanitizer.sanitize(text), u.scheme == "http" || u.scheme == "https" else { return }
-        if let inner = Self.embeddedMedia(in: u) { addCandidate(inner) }
+        if let inner = embeddedMedia(in: u) { addCandidate(inner) }
         addCandidate(u)
     }
 
@@ -268,12 +282,12 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             // 统计 / 广告 / 日志请求里常带 video、play 字样
             let host = url.host?.lowercased() ?? ""
             let noise = ["google", "baidu.com", "cnzz", "umeng", "51.la", "doubleclick", "hm.baidu", "analytics", "beacon"]
-            if noise.contains(where: { host.contains($0) }) && !Self.isStrong(url) { return }
+            if noise.contains(where: { host.contains($0) }) && !isStrong(url) { return }
         }
         seen.insert(key)
-        if Self.isStrong(url) {
+        if isStrong(url) {
             // 强候选排到弱候选前面；短暂宽限后收尾（同一页面常先后报出 master / variant）
-            let firstWeak = candidates.firstIndex { !Self.isStrong($0) } ?? candidates.endIndex
+            let firstWeak = candidates.firstIndex { !isStrong($0) } ?? candidates.endIndex
             candidates.insert(url, at: firstWeak)
             scheduleGraceFinish()
         } else {
@@ -302,8 +316,8 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                  decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if let url = navigationAction.request.url {
-            if let inner = Self.embeddedMedia(in: url) { addCandidate(inner) }
-            if Self.isStrong(url) {
+            if let inner = embeddedMedia(in: url) { addCandidate(inner) }
+            if isStrong(url) {
                 // iframe / 跳转直接指向媒体文件：截获即可，不让 WebView 自己去播
                 addCandidate(url)
                 decisionHandler(.cancel)
@@ -323,7 +337,8 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         let mime = navigationResponse.response.mimeType?.lowercased() ?? ""
         if let url = navigationResponse.response.url,
-           mime.hasPrefix("video/") || mime.contains("mpegurl") || mime == "application/dash+xml" {
+           mime.hasPrefix("video/") || mime.contains("mpegurl") || mime == "application/dash+xml"
+            || (includeAudio && mime.hasPrefix("audio/")) {
             addCandidate(url)
             decisionHandler(.cancel)
             return

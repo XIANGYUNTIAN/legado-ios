@@ -109,6 +109,8 @@ final class ListeningSession: ObservableObject {
     /// 同一本书「从此处续播」不停止，定时停止继续有效。
     func start(book: Book, chapters: [ListeningChapter], loader: ChapterLoader?,
                chapter: Int, fromOffset offset: Int?) {
+        // 与有声书播放互斥：开始朗读先停掉音频
+        if AudioSession.shared.isActive { AudioSession.shared.stop() }
         if let current = self.book, current.id != book.id {
             if speech.isActive { speech.stop() }
             clear()

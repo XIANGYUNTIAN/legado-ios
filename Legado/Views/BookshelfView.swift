@@ -256,6 +256,12 @@ struct BookshelfView: View {
                         .font(.body)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                    if isAudioBook(book) {
+                        Image(systemName: "headphones")
+                            .font(.caption2)
+                            .foregroundStyle(LGDesign.accent)
+                            .accessibilityLabel("有声书")
+                    }
                     if book.hasUpdate {
                         updateBadge(book.newChapterCount)
                     }
@@ -299,6 +305,15 @@ struct BookshelfView: View {
             }
         }
         .contextMenu { bookContextMenu(book) }
+    }
+
+    /// 这本书是否来自有声书源（书架角标）
+    private func isAudioBook(_ book: Book) -> Bool {
+        guard let sid = book.sourceId, !sid.isEmpty else { return false }
+        let key = BookSource.normalizedURL(sid)
+        return sourceStore.sources.first {
+            BookSource.normalizedURL($0.bookSourceUrl) == key && $0.bookSourceType == .audio
+        } != nil
     }
 
     /// 阅读进度（0…1）；没有章节总数时不画进度条
@@ -434,6 +449,16 @@ struct BookshelfView: View {
                     if book.hasUpdate {
                         updateBadge(book.newChapterCount)
                             .offset(x: 6, y: -6)
+                    }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if isAudioBook(book) {
+                        Image(systemName: "headphones")
+                            .font(.caption2)
+                            .padding(5)
+                            .background(.regularMaterial, in: Circle())
+                            .offset(x: 4, y: -4)
+                            .accessibilityLabel("有声书")
                     }
                 }
             Text(book.displayTitle)

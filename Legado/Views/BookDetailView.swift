@@ -230,8 +230,7 @@ struct BookDetailView: View {
                 Button {
                     showReader = true
                 } label: {
-                    Label(isOnShelf && current.lastChapterIndex > 0 ? "继续阅读" : "开始阅读",
-                          systemImage: "book.fill")
+                    Label(readButtonTitle, systemImage: isAudioSource ? "headphones" : "book.fill")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -242,6 +241,22 @@ struct BookDetailView: View {
         .padding(.horizontal)
         .padding(.vertical, 10)
         .background(.regularMaterial)
+    }
+
+    /// 有声书源：按钮写「开始播放」
+    private var isAudioSource: Bool {
+        guard let sid = current.sourceId, !sid.isEmpty else { return false }
+        let key = BookSource.normalizedURL(sid)
+        return sourceStore.sources.first {
+            BookSource.normalizedURL($0.bookSourceUrl) == key && $0.bookSourceType == .audio
+        } != nil
+    }
+
+    private var readButtonTitle: String {
+        if isAudioSource {
+            return isOnShelf && current.lastChapterIndex > 0 ? "继续播放" : "开始播放"
+        }
+        return isOnShelf && current.lastChapterIndex > 0 ? "继续阅读" : "开始阅读"
     }
 
     private func addToShelf() {

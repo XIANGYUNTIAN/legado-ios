@@ -407,6 +407,34 @@ final class ChapterLoader: @unchecked Sendable {
         var video: Bool
     }
 
+    /// 有声书一集的抓取结果：正文规则的**原文**（不清洗、不拼多页），以及页面本身。
+    /// 音频地址可能是规则直接返回的一条 URL，也可能藏在页面 HTML / JS 里，
+    /// 所以把 raw、html、pageURL、headers 一起交给 AudioSession 决定下一步（必要时嗅探）。
+    struct MediaPayload {
+        var raw: String
+        var html: String
+        var pageURL: URL
+        var headers: [String: String]
+    }
+
+    /// 抓取一集「正文」原文（有声书专用）。与 loadContentPages 的区别：
+    /// 不做文本清洗、不拼 nextContentUrl、不写章节文本缓存——音频地址不是正文。
+    func loadMediaPayload(title: String, url: String, nextChapterUrl: String?) async throws -> MediaPayload {
+        let contentRule = source.ruleContent?.content ?? ""
+        let base = currentTocBase()
+        let request = try await analyze(url, baseUrl: base, referer: bookAbsolute)
+        let (html, pageURL) = try await Self.fetch(request)
+        let raw: String = try await onEngine { [weak self] e -> String in
+            guard let self else { return "" }
+            e.resetTransientState()
+            e.setBaseUrl(pageURL.absoluteString)
+            e.setChapter(title: title, nextUrl: nextChapterUrl)
+            return (try? e.getString(contentRule, content: html)) ?? ""
+        }
+        return MediaPayload(raw: raw.trimmingCharacters(in: .whitespacesAndNewlines),
+                            html: html, pageURL: pageURL, headers: request.headers)
+    }
+
     /// 正文多页抓取：首页 → 视频 / 漫画判定 → nextContentUrl 拼接 → 清洗 → replaceRegex → 替换规则
     private func loadContentPages(rule: String, title: String, nextChapterUrl: String?) async throws -> ChapterContent {
         let contentRule = source.ruleContent?.content ?? ""

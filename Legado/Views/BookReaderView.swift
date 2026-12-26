@@ -330,6 +330,10 @@ struct BookReaderView: View {
         if book.format == .cbz {
             return AnyView(ComicArchiveReaderView(book: book))
         }
+        // 有声书源：独立音频播放器（后台播放 / 锁屏控制 / 自动下一集）
+        if let audioSource = matchedSource(), audioSource.bookSourceType == .audio {
+            return AnyView(AudioPlayerView(book: book, source: audioSource))
+        }
         // 视频书源：整页走独立视频阅读器，不触碰文本引擎
         // （文本阅读器对 ruleContent 结果一律走文本清洗，会把播放地址当正文）
         // isVideoLike 同时覆盖缺失 bookSourceType 的第三方视频站书源。
