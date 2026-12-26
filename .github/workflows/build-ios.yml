@@ -47,6 +47,9 @@ jobs:
       - name: Logic tests (legado:// / yuedu:// import links, file routing, shelf update rule)
         run: bash tools/url_scheme_harness/run.sh
 
+      - name: Logic tests (source maker heuristics)
+        run: bash tools/source_maker_harness/run.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
