@@ -32,6 +32,9 @@ jobs:
       - name: Logic tests (source-switch title alignment)
         run: bash tools/title_align_harness/run.sh
 
+      - name: Logic tests (listening follow policy)
+        run: bash tools/listening_follow_harness/run.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

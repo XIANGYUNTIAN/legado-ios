@@ -39,7 +39,12 @@ struct SpeechPlayerBar: View {
             .foregroundStyle(.secondary)
 
             Group {
-                if tts.isLoading {
+                if let failure = tts.loadFailure {
+                    // 章节加载失败：停在本章，点播放重试（不再一路跳过后续章节）
+                    Label(failure, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                } else if tts.isLoading {
                     HStack(spacing: 6) {
                         ProgressView()
                         Text("正在加载章节…")

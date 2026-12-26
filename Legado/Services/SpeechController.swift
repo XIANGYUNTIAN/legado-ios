@@ -24,6 +24,8 @@ final class SpeechController: NSObject, ObservableObject {
     private(set) var paragraphOffsets: [Int] = []
     /// paragraphs[0] 是否为额外注入的章节标题（正文本身不含）
     @Published private(set) var titleInjected = false
+    /// 章节正文加载失败（网络 / 书源错误）：停在该章并暂停，点播放重试本章（不再连跳后续章节）
+    @Published private(set) var loadFailure: String?
     /// 定时停止的截止时间（只在设置 / 取消时发布一次；倒计时由 SpeechPlayerBar 用 TimelineView 自行渲染，
     /// 避免每秒发布导致整个阅读页 body 重算）
     @Published private(set) var sleepDeadline: Date?
@@ -51,12 +53,15 @@ final class SpeechController: NSObject, ObservableObject {
         }
     }
 
-    // MARK: 数据源（由阅读器注入）
+    // MARK: 数据源（由 ListeningSession 注入；阅读页在前台时经会话转给阅读页）
     var bookTitle = ""
     var chapterCount = 0
     var chapterTitle: (Int) -> String = { _ in "" }
-    var textProvider: (Int) async -> String = { _ in "" }
+    /// 章节正文：nil 表示**加载失败**（暂停在该章，可重试）；空串表示本章无可读文本（跳到下一章）
+    var textProvider: (Int) async -> String? = { _ in "" }
     var onChapterChange: (Int) -> Void = { _ in }
+    /// 一章正文已就绪并开始朗读（会话据此预取下一章、记录进度）
+    var onChapterReady: (Int) -> Void = { _ in }
 
     private let synthesizer = AVSpeechSynthesizer()
     private var sleepTimer: Timer?
@@ -168,7 +173,12 @@ final class SpeechController: NSObject, ObservableObject {
             synthesizer.continueSpeaking()
             isPlaying = true
             resumeSleepCountdown()
-        } else if isLoading || paragraphs.isEmpty {
+        } else if !isLoading, paragraphs.isEmpty {
+            // 本章加载失败后点播放：重新加载本章
+            isPlaying = true
+            resumeSleepCountdown()
+            loadChapter(chapterIndex, paragraph: 0)
+        } else if isLoading {
             // 章节还在加载：只记录意图，加载完成后开读
             isPlaying = true
             resumeSleepCountdown()
@@ -188,6 +198,7 @@ final class SpeechController: NSObject, ObservableObject {
         isPlaying = false
         isActive = false
         isLoading = false
+        loadFailure = nil
         cancelSleepTimer()
         if Self.activeController === self || Self.activeController == nil {
             Self.activeController = nil
@@ -299,12 +310,22 @@ final class SpeechController: NSObject, ObservableObject {
         utteranceBase = 0
         spokenLocation = 0
         isLoading = true
+        loadFailure = nil
         onChapterChange(index)
         let token = loadToken
         Task { @MainActor in
-            let text = await textProvider(index)
+            let loaded = await textProvider(index)
             guard token == loadToken, isActive else { return }
             isLoading = false
+            guard let text = loaded else {
+                // 加载失败：不连跳后续章节（离线 / 书源故障时会一路跳到书尾），暂停在本章等用户重试
+                loadFailure = "「\(chapterTitle(index))」加载失败，点播放重试"
+                wantsPlaying = false
+                isPlaying = false
+                pauseSleepCountdown()
+                updateNowPlaying()
+                return
+            }
             let split = Self.splitParagraphsWithOffsets(text)
             let parts = split.map { $0.text }
             // 空章节 / 抓取失败：跳到下一章，避免卡住
@@ -324,6 +345,7 @@ final class SpeechController: NSObject, ObservableObject {
             paragraphOffsets = inject ? [0] + offsets : offsets
             paragraphs = inject ? [title] + parts : parts
             paragraphIndex = min(paragraph, paragraphs.count - 1)
+            onChapterReady(index)
 
             // 从阅读位置开始：找「范围包含该偏移」的段（最后一个起点 ≤ 偏移的正文段），段内从该字开始
             var startBase = 0

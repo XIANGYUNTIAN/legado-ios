@@ -139,7 +139,19 @@ struct BookReaderView: View {
     @EnvironmentObject private var bookStore: BookStore
     @EnvironmentObject private var settings: ReaderSettings
     /// 听书控制器（系统朗读，逐段读、自动连章）
-    @StateObject private var tts = SpeechController()
+    /// 全局听书会话（后台听书 / 边听边浏览）：朗读控制器不再归阅读页所有，退出阅读页不停止朗读
+    @ObservedObject private var listening = ListeningSession.shared
+    @ObservedObject private var tts: SpeechController = ListeningSession.shared.speech
+    /// 本阅读页在会话上的挂接令牌（disappear 时只摘自己的挂接）
+    @State private var listenToken: UUID? = nil
+    /// 本阅读页是否已计入会话的可见阅读页（onAppear / onDisappear 成对）
+    @State private var countedVisible = false
+    /// 听书「跟读 / 自由浏览」状态
+    @State private var follow = ListeningFollowTracker()
+    /// 分页模式：自由浏览时用户翻到的页（章 + 页文本坐标范围），朗读追上来时自动恢复跟读
+    @State private var browsePage: (chapter: Int, range: NSRange)? = nil
+    /// 滚动模式「回到朗读处」：滚到正在朗读的段
+    @State private var scrollFollowTrigger = 0
     /// 听书跟页（分页模式）：当前朗读段落的章内偏移与令牌
     @State private var ttsFollowOffset: Int? = nil
     @State private var ttsFollowToken = 0
@@ -350,7 +362,11 @@ struct BookReaderView: View {
                 // 设置面板打开时以底部 inset 承载（正文自动上移，面板不遮挡正文 → live preview 可见）；
                 // 否则显示阅读工具栏（沉浸时按 chrome 显隐）。听书时控制条常驻其上。
                 VStack(spacing: 8) {
-                    if tts.isActive {
+                    if listeningHere {
+                        if !follow.isFollowing {
+                            listeningBrowseButtons
+                                .padding(.horizontal, 12)
+                        }
                         SpeechPlayerBar(tts: tts, foreground: settings.effectiveForeground)
                             .padding(.horizontal, 12)
                     }
@@ -452,6 +468,10 @@ struct BookReaderView: View {
             // 退出阅读器：取消在跑的下载（审计 #22）
             .onDisappear { downloadTask?.cancel() }
             .onAppear {
+                if !countedVisible {
+                    countedVisible = true
+                    listening.readerAppeared()
+                }
                 // 避免 sheet dismiss 等原因导致重复加载、进度被重置
                 if !didLoad {
                     didLoad = true
@@ -460,7 +480,12 @@ struct BookReaderView: View {
             }
             .onDisappear {
                 saveCurrentPagePosition()
-                tts.stop()
+                // 不再停止朗读：退出阅读页后由会话继续（后台听书 + 迷你条），并把朗读位置落盘
+                if countedVisible {
+                    countedVisible = false
+                    listening.readerDisappeared(token: listenToken)
+                }
+                listenToken = nil
             }
             .onChange(of: tts.paragraphIndex) { _, _ in followSpeechInPagedMode() }
             .onChange(of: tts.paragraphs.count) { _, _ in followSpeechInPagedMode() }
@@ -532,6 +557,8 @@ struct BookReaderView: View {
                 // 听书跟页：朗读到哪页翻到哪页
                 followOffset: ttsFollowOffset,
                 followToken: ttsFollowToken,
+                // 用户手动翻页（非跟读翻页）：决定继续跟读还是进入自由浏览
+                onUserPageTurn: { chapterIdx, range in handleUserPageTurn(chapterIdx, range) },
                 // 沉浸「单击中央」：页面模式下由原生 tap 手势触发
                 onImmersiveTap: { immersiveChromeVisible.toggle() }
             )
@@ -586,7 +613,7 @@ struct BookReaderView: View {
                                     }
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 200)
-                            } else if tts.isActive, tts.chapterIndex == chapterIndex, !tts.paragraphs.isEmpty {
+                            } else if listeningHere, tts.chapterIndex == chapterIndex, !tts.paragraphs.isEmpty {
                                 // 听书中：按段渲染，高亮正在朗读的段落，便于自动滚动跟读
                                 ttsParagraphsView
                             } else {
@@ -676,11 +703,24 @@ struct BookReaderView: View {
                 if armed { evaluatePreload(proxy: proxy) }
             }
             .onChange(of: tts.paragraphIndex) { _, index in
-                guard tts.isActive, settings.pageMode == .scroll, tts.chapterIndex == currentIndex else { return }
+                // 自由浏览中不把正文拽回朗读处
+                guard listeningHere, follow.isFollowing, settings.pageMode == .scroll,
+                      tts.chapterIndex == currentIndex else { return }
                 withAnimation(.easeInOut(duration: 0.35)) {
                     proxy.scrollTo("tts-p-\(index)", anchor: .center)
                 }
             }
+            // 「回到朗读处」：滚到正在朗读的段
+            .onChange(of: scrollFollowTrigger) { _, _ in
+                guard listeningHere, tts.chapterIndex == currentIndex else { return }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo("tts-p-\(tts.paragraphIndex)", anchor: .center)
+                }
+            }
+            // 用户拖动正文（程序 scrollTo 不算）→ 自由浏览
+            .modifier(UserScrollDetector(enabled: listeningHere) {
+                if follow.isFollowing { follow.userScrolled() }
+            })
             .onChange(of: scrollToTopTrigger) { _, _ in
                 withAnimation { proxy.scrollTo("topAnchor", anchor: .top) }
             }
@@ -764,8 +804,7 @@ struct BookReaderView: View {
     private var readerToolbar: some View {
         HStack(spacing: 4) {
             Button {
-                if settings.pageMode == .page { goToChapter(currentIndex - 1) }
-                else { switchTo(index: currentIndex - 1) }
+                userJump(to: currentIndex - 1)
             } label: {
                 Image(systemName: "chevron.up")
                     .frame(width: 44, height: 44)
@@ -784,8 +823,7 @@ struct BookReaderView: View {
             .foregroundStyle(settings.effectiveForeground)
 
             Button {
-                if settings.pageMode == .page { goToChapter(currentIndex + 1) }
-                else { switchTo(index: currentIndex + 1) }
+                userJump(to: currentIndex + 1)
             } label: {
                 Image(systemName: "chevron.down")
                     .frame(width: 44, height: 44)
@@ -809,7 +847,7 @@ struct BookReaderView: View {
             Button {
                 startListening()
             } label: {
-                Image(systemName: tts.isActive ? "headphones.circle.fill" : "headphones")
+                Image(systemName: listeningHere ? "headphones.circle.fill" : "headphones")
                     .frame(width: 44, height: 44)
             }
             .disabled(chapters.isEmpty)
@@ -869,34 +907,185 @@ struct BookReaderView: View {
         return (title as NSString).length + 2
     }
 
-    /// 分页模式听书：把正在朗读的位置（精确到字）交给 PagedReaderView 翻页；同页不会重复翻
+    /// 这本书正在本会话朗读（全局会话可能在朗读另一本书）
+    private var listeningHere: Bool {
+        tts.isActive && listening.book?.id == book.id
+    }
+
+    /// 朗读位置（页文本坐标：标题头 + 正文偏移）
+    private func spokenPageOffset(bodyOffset: Int? = nil) -> Int {
+        ttsHeaderLength(tts.chapterIndex) + (bodyOffset ?? tts.speakingOffset)
+    }
+
+    /// 分页模式听书：跟读时把正在朗读的位置（精确到字）交给 PagedReaderView 翻页；同页不会重复翻。
+    /// 自由浏览时不翻页；朗读推进到用户正在看的那页时自动恢复跟读。
     @MainActor
     private func followSpeechInPagedMode(bodyOffset: Int? = nil) {
-        guard tts.isActive, settings.pageMode == .page, tts.chapterIndex == currentIndex else { return }
-        ttsFollowOffset = ttsHeaderLength(currentIndex) + (bodyOffset ?? tts.speakingOffset)
+        guard listeningHere, settings.pageMode == .page else { return }
+        let spoken = spokenPageOffset(bodyOffset: bodyOffset)
+        if !follow.isFollowing {
+            let resumed = follow.speechAdvanced(
+                viewChapter: browsePage?.chapter ?? currentIndex, visibleRange: browsePage?.range,
+                spokenChapter: tts.chapterIndex, spokenOffset: spoken)
+            guard resumed else { return }
+            browsePage = nil
+        }
+        guard tts.chapterIndex == currentIndex else { return }
+        ttsFollowOffset = spoken
         ttsFollowToken += 1
     }
 
-    /// 从当前阅读位置开始朗读（分页：当前页首字；滚动：章首）；已在听书时再次点按即停止
+    /// 分页模式用户翻页完成：可见页包含朗读位置 → 跟读，否则 → 自由浏览
+    @MainActor
+    private func handleUserPageTurn(_ chapterIdx: Int, _ range: NSRange) {
+        guard listeningHere else { return }
+        let browsing = follow.userTurnedPage(chapter: chapterIdx, pageRange: range,
+                                             spokenChapter: tts.chapterIndex,
+                                             spokenOffset: spokenPageOffset())
+        browsePage = browsing ? (chapterIdx, range) : nil
+    }
+
+    /// 用户主动跳章（目录 / 工具栏上一章、下一章）：跳到的不是朗读章 → 自由浏览
+    @MainActor
+    private func userJump(to index: Int) {
+        guard chapters.indices.contains(index) else { return }
+        if listeningHere {
+            follow.userJumped(toChapter: index, spokenChapter: tts.chapterIndex)
+            browsePage = nil
+        }
+        if settings.pageMode == .page { goToChapter(index) } else { switchTo(index: index) }
+    }
+
+    /// 会话切章（朗读读到下一章 / 播放条切章）：跟读时阅读页跟过去，自由浏览时不动
+    @MainActor
+    private func speechChapterChanged(_ index: Int) {
+        guard follow.isFollowing, chapters.indices.contains(index), index != currentIndex else { return }
+        goToChapter(index)
+    }
+
+    /// 听书用正文：nil 表示加载失败（控制器暂停在该章，可点播放重试）；空串表示本章无可读文本
+    @MainActor
+    private func listeningText(_ index: Int) async -> String? {
+        guard chapters.indices.contains(index) else { return "" }
+        let chapter = chapters[index]
+        if let text = chapter.text, !text.isEmpty {
+            if chapterTexts[index] != text { chapterTexts[index] = text }
+            return text
+        }
+        if chapter.isImagePage { return "" }
+        if let cached = chapterTexts[index], !cached.isEmpty { return cached }
+        let text = await fetchContentText(for: index)
+        if let text, !text.isEmpty { chapterTexts[index] = text }
+        return text
+    }
+
+    /// 阅读章节 → 会话章节快照（阅读页关闭后会话据此自己取正文）
+    private func listeningChapters() -> [ListeningChapter] {
+        chapters.map {
+            ListeningChapter(title: $0.title, rawTitle: $0.rawTitle, url: $0.url, altUrls: $0.altUrls,
+                             text: $0.text, isImagePage: $0.isImagePage)
+        }
+    }
+
+    /// 把阅读页挂到听书会话上（仅当会话正在朗读这本书；目录加载完成后调用）
+    @MainActor
+    private func attachToListening() {
+        guard listening.isTracking(bookId: book.id), !chapters.isEmpty else { return }
+        listenToken = listening.attachReader(
+            bookId: book.id, chapters: listeningChapters(), loader: readerLoader(),
+            provider: { index in await listeningText(index) },
+            onChapterChange: { index in speechChapterChanged(index) }
+        )
+    }
+
+    /// 只在正在朗读的就是这本书时停止（换源 / 撤销换源）
+    @MainActor
+    private func stopListeningIfHere() {
+        if listeningHere { listening.stop() }
+        listenToken = nil
+        follow.begin()
+        browsePage = nil
+    }
+
+    /// 当前可见位置的正文偏移（分页：当前页首字；滚动：按滚动比例估算的位置）
+    private func visibleBodyOffset() -> Int {
+        max(0, lastPageOffset - ttsHeaderLength(currentIndex))
+    }
+
+    /// 从当前阅读位置开始朗读；本书已在听书时再次点按即停止。另一本书在听时由会话先停掉它。
     @MainActor
     private func startListening() {
-        if tts.isActive {
-            tts.stop()
+        if listeningHere {
+            listening.stop()
             return
         }
-        tts.bookTitle = book.displayTitle
-        tts.chapterCount = chapters.count
-        tts.chapterTitle = { index in chapters[safe: index]?.title ?? "" }
-        tts.textProvider = { index in await ensureChapterText(index) }
-        tts.onChapterChange = { index in
-            if index != currentIndex { goToChapter(index) }
-        }
-        // 分页模式：当前页的章内偏移减去标题头 = 正文偏移；滚动模式无段落级可见位置，从章首读
-        var startOffset: Int? = nil
+        beginListening(chapter: currentIndex, bodyOffset: visibleBodyOffset())
+    }
+
+    @MainActor
+    private func beginListening(chapter: Int, bodyOffset: Int) {
+        guard chapters.indices.contains(chapter) else { return }
+        follow.begin()
+        browsePage = nil
+        listening.start(book: progressSnapshot(), chapters: listeningChapters(), loader: readerLoader(),
+                        chapter: chapter, fromOffset: bodyOffset > 0 ? bodyOffset : nil)
+        attachToListening()
+    }
+
+    /// 「回到朗读处」：恢复跟读，阅读页跳到正在朗读的章 / 页 / 段
+    @MainActor
+    private func snapBackToSpeech() {
+        follow.snapBack()
+        browsePage = nil
+        let spokenChapter = tts.chapterIndex
+        guard chapters.indices.contains(spokenChapter) else { return }
         if settings.pageMode == .page {
-            startOffset = max(0, lastPageOffset - ttsHeaderLength(currentIndex))
+            if spokenChapter != currentIndex { goToChapter(spokenChapter) }
+            Task { @MainActor in
+                // 朗读章正文可能是会话后台取的，阅读页缓存里还没有：取到后再按字翻页
+                _ = await ensureChapterText(spokenChapter)
+                followSpeechInPagedMode()
+            }
+        } else {
+            if spokenChapter != currentIndex { switchTo(index: spokenChapter) }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 450_000_000)   // 等切章后的回顶与段落渲染
+                scrollFollowTrigger += 1
+            }
         }
-        tts.start(chapter: currentIndex, fromOffset: startOffset)
+    }
+
+    /// 「从此处续播」：朗读改从当前可见位置开始（同一本书，不打断定时停止）
+    @MainActor
+    private func resumeListeningHere() {
+        follow.resumeHere()
+        beginListening(chapter: currentIndex, bodyOffset: visibleBodyOffset())
+    }
+
+    /// 自由浏览时显示在播放条上方的两个按钮
+    private var listeningBrowseButtons: some View {
+        HStack(spacing: 10) {
+            let direction = ListeningFollowTracker.direction(
+                viewChapter: currentIndex, viewOffset: lastPageOffset,
+                spokenChapter: tts.chapterIndex, spokenOffset: spokenPageOffset())
+            Button {
+                snapBackToSpeech()
+            } label: {
+                Label("回到朗读处", systemImage: direction == .behind ? "arrow.up.circle" : "arrow.down.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            Button {
+                resumeListeningHere()
+            } label: {
+                Label("从此处续播", systemImage: "play.circle")
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .font(.subheadline.weight(.medium))
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     // MARK: - 章节目录
@@ -906,7 +1095,7 @@ struct BookReaderView: View {
             List(chapters.indices, id: \.self) { index in
                 let chapter = chapters[index]
                 Button {
-                    goToChapter(index)
+                    userJump(to: index)
                     showChapterList = false
                 } label: {
                     HStack {
@@ -1494,7 +1683,10 @@ struct BookReaderView: View {
                     }
                 }
                 // 恢复上次阅读进度（越界时回退到首章）
-                let savedIndex = min(max(book.lastChapterIndex, 0), max(result.count - 1, 0))
+                var savedIndex = min(max(book.lastChapterIndex, 0), max(result.count - 1, 0))
+                // 这本书正在朗读（点迷你条 / 从书架重新进入）：从朗读到的章开始
+                let resumeSpoken = listening.isTracking(bookId: book.id) && result.indices.contains(tts.chapterIndex)
+                if resumeSpoken { savedIndex = tts.chapterIndex }
                 let restored = result[safe: savedIndex]
                 await MainActor.run {
                     chapters = result
@@ -1509,8 +1701,13 @@ struct BookReaderView: View {
                     scrollTracker.hasScrolled = false
                     scrollTracker.lastSavedOffset = -1
                     scrollTracker.suppressUntil = Date().addingTimeInterval(0.6)
-                    // 恢复退出前页位置（章内字符偏移）；无记录则从章首页开始
-                    restorePageOffset = PagePositionStore.shared.offset(bookId: book.id, chapter: savedIndex)
+                    // 恢复退出前页位置（章内字符偏移）；无记录则从章首页开始。
+                    // 正在朗读这本书：定位到朗读处（页文本坐标 = 标题头 + 正文偏移）
+                    if resumeSpoken, !tts.paragraphs.isEmpty {
+                        restorePageOffset = ttsHeaderLength(savedIndex) + tts.speakingOffset
+                    } else {
+                        restorePageOffset = PagePositionStore.shared.offset(bookId: book.id, chapter: savedIndex)
+                    }
                     // 同步 lastPageOffset：PagedReaderView 重建（排版设置变化）时以此定位当前页
                     lastPageOffset = restorePageOffset ?? 0
                     #if canImport(PDFKit)
@@ -1530,6 +1727,8 @@ struct BookReaderView: View {
                         isLoadingMore = true
                     }
                     isLoading = false
+                    // 目录就绪：正在听这本书时把阅读页挂到会话上（正文经阅读页取、切章转给阅读页跟页）
+                    attachToListening()
                     // 目录正常：记下当前章标题与章节数（换源时按章节名对齐进度）
                     if !tocDegraded { recordProgress(savedIndex) }
                     scrollToTopTrigger += 1
@@ -1655,8 +1854,8 @@ struct BookReaderView: View {
     @MainActor
     private func adoptSourceSwitch(_ prepared: PreparedSourceSwitch, automatic: Bool,
                                    reason: String? = nil) async -> [ReaderChapter] {
-        // 旧书源的朗读 / 下载 / 漫画 / 视频状态全部作废
-        tts.stop()
+        // 旧书源的朗读 / 下载 / 漫画 / 视频状态全部作废（朗读只停这本书的，别的书在听不受影响）
+        stopListeningIfHere()
         downloadTask?.cancel()
         comicPages = []
         comicReferer = nil
@@ -1687,7 +1886,7 @@ struct BookReaderView: View {
     private func revertSourceSwitch() {
         let snapshot = progressSnapshot()
         guard let reverted = bookStore.revertSourceSwitch(snapshot) else { return }
-        tts.stop()
+        stopListeningIfHere()
         downloadTask?.cancel()
         comicPages = []
         comicReferer = nil
@@ -2067,4 +2266,27 @@ struct ChapterProgressHint: Equatable {
     let title: String?
     let index: Int
     let total: Int?
+}
+
+// MARK: - 听书：用户滚动检测
+
+/// 听书时检测「用户拖动正文」（程序 scrollTo 不算）：iOS 18 用 onScrollPhaseChange，iOS 17 用拖动手势兜底
+private struct UserScrollDetector: ViewModifier {
+    let enabled: Bool
+    let onUserScroll: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollPhaseChange { _, phase in
+                if enabled, phase == .interacting { onUserScroll() }
+            }
+        } else {
+            content.simultaneousGesture(
+                DragGesture(minimumDistance: 12).onChanged { _ in
+                    if enabled { onUserScroll() }
+                }
+            )
+        }
+    }
 }

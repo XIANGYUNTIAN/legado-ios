@@ -47,6 +47,9 @@ struct PagedReaderView: UIViewControllerRepresentable {
     /// 听书跟页：章内字符偏移（pageText 坐标）+ 变更令牌；令牌变化时翻到含该偏移的页
     var followOffset: Int? = nil
     var followToken: Int = 0
+    /// 用户手动翻页完成（手势翻页，不含跟读 / 外部跳章的程序翻页）：(chapterIndex, 页文本坐标范围)。
+    /// 听书时据此判定「继续跟读」还是「自由浏览」。
+    var onUserPageTurn: @MainActor (Int, NSRange) -> Void = { _, _ in }
     /// 沉浸模式「单击中央」回调。页面模式下用原生 UITapGestureRecognizer 触发，
     /// 避免被 UIPageViewController 的 pan/卷页手势吞掉（SwiftUI SpatialTapGesture 的失效根因）。
     var onImmersiveTap: () -> Void = {}
@@ -532,6 +535,10 @@ struct PagedReaderView: UIViewControllerRepresentable {
             let offset = ranges.indices.contains(p) ? ranges[p].location : 0
             parent.selection = c
             parent.onPageChange(c, p, offset)
+            // didFinishAnimating 只在手势翻页完成时回调（setViewControllers 不触发）→ 即用户翻页
+            if ranges.indices.contains(p) {
+                parent.onUserPageTurn(c, ranges[p])
+            }
             trimCache(around: c)
         }
 
