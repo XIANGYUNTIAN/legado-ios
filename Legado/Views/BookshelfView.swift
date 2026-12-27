@@ -784,7 +784,10 @@ extension BookshelfView {
             }
             .onAppear { proxy.scrollTo(currentFilter.storageKey, anchor: .center) }
         }
-        .background(LGDesign.pageBackground.opacity(0.96))
+        // build 35：背景只铺 chips 自身。ShapeStyle 版 .background 默认 ignoresSafeAreaEdges: .all，
+        // chips 行贴着顶部安全区（导航栏）时，96% 不透明的页面底色会一路向上铺满导航栏区域，
+        // 在 iOS 26+（导航栏透明 / Liquid Glass，大标题绘制在内容层之下）把「书架（N）」大标题盖成近乎透明。
+        .background(LGDesign.pageBackground.opacity(0.96), ignoresSafeAreaEdges: [])
     }
 
     fileprivate func chip(_ f: ShelfFilter) -> some View {

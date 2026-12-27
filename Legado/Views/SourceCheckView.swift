@@ -152,7 +152,8 @@ struct SourceCheckView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding()
-        .background(.bar)
+        // build 35：同书架 chips —— 顶部 header 的 .bar 背景不得向上铺进导航栏区域盖住标题
+        .background(.bar, ignoresSafeAreaEdges: [])
     }
 
     // MARK: - 底部操作
