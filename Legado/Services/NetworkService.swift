@@ -559,8 +559,7 @@ final class NetworkService: ObservableObject {
     static func metaCharset(_ html: String) -> String? {
         let head = String(html.prefix(2048))
         // 形如 charset=xxx 的声明
-        if let regex = try? NSRegularExpression(
-            pattern: "charset\\s*=\\s*[\"']?\\s*([A-Za-z0-9_\\-]+)", options: .caseInsensitive
+        if let regex = RegexCache.shared.regex("charset\\s*=\\s*[\"']?\\s*([A-Za-z0-9_\\-]+)", options: .caseInsensitive
         ) {
             let ns = head as NSString
             if let match = regex.firstMatch(

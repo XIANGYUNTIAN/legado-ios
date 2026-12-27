@@ -82,7 +82,7 @@ struct LocalBookReader {
                  .replacingOccurrences(of: "\r", with: "\n")
 
         let pattern = #"(?m)^[ \t]*(?:第[0-9０-９零一二三四五六七八九十百千万两]+\s*[章回节卷集部篇][^\n]*|序[章幕言折][^\n]*|楔子[^\n]*|番外[篇卷]?[0-9零一二三四五六七八九十百千万]*[^\n]*|Chapter\s*[0-9]+[^\n]*)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+        guard let regex = RegexCache.shared.regex(pattern) else {
             return fallbackSegments(text, title: title)
         }
         let ns = text as NSString
@@ -203,10 +203,8 @@ struct LocalBookReader {
     /// 等以 w:t 开头的格式标签会被误当文本节点，把原始 XML 当正文输出（v34 的症状）。
     private static func extractWText(_ block: String) -> String {
         let ns = block as NSString
-        guard let paraRe = try? NSRegularExpression(
-                pattern: #"<(?:w:)?p(?:\s[^>]*)?>([\s\S]*?)</(?:w:)?p>"#, options: []),
-              let textRe = try? NSRegularExpression(
-                pattern: #"<(?:w:)?t(?:\s[^>]*)?>([\s\S]*?)</(?:w:)?t>"#, options: []) else {
+        guard let paraRe = RegexCache.shared.regex(#"<(?:w:)?p(?:\s[^>]*)?>([\s\S]*?)</(?:w:)?p>"#, options: []),
+              let textRe = RegexCache.shared.regex(#"<(?:w:)?t(?:\s[^>]*)?>([\s\S]*?)</(?:w:)?t>"#, options: []) else {
             return ""
         }
         var lines: [String] = []

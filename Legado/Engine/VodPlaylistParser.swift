@@ -134,7 +134,7 @@ enum VodPlaylistParser {
 
     /// JSON 解析失败 / 站点把播放地址写在 HTML script 里时，全文捞直链。
     private static func collectPlain(_ text: String, into out: inout [VodEpisode], base: URL) {
-        guard let rx = try? NSRegularExpression(pattern: #"https?://[^\s"'<>]+"#) else { return }
+        guard let rx = RegexCache.shared.regex(#"https?://[^\s"'<>]+"#) else { return }
         let ns = text as NSString
         for m in rx.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
             var s = ns.substring(with: m.range)

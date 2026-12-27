@@ -940,7 +940,7 @@ struct BookSearchView: View {
     private func cleanTitle(_ raw: String) -> String {
         guard raw.contains("<") else { return raw }
         var s = raw
-        if let rx = try? NSRegularExpression(pattern: "<[^>]+>", options: []) {
+        if let rx = RegexCache.shared.regex("<[^>]+>", options: []) {
             let range = NSRange(location: 0, length: s.utf16.count)
             s = rx.stringByReplacingMatches(in: s, range: range, withTemplate: " ")
         }

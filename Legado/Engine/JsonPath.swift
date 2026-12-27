@@ -476,7 +476,7 @@ enum JsonPath {
             if flags.contains("i") { options.insert(.caseInsensitive) }
             pattern = String(pattern[pattern.index(after: pattern.startIndex)..<close])
         }
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return false }
+        guard let regex = RegexCache.shared.regex(pattern, options: options) else { return false }
         let range = NSRange(location: 0, length: (value as NSString).length)
         // Jayway =~ 为整串匹配
         guard let match = regex.firstMatch(in: value, range: range) else { return false }

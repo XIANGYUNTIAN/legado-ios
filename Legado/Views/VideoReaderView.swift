@@ -751,7 +751,7 @@ struct VideoReaderView: View {
         ]
         let ns = html as NSString
         for pattern in patterns {
-            guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+            guard let rx = RegexCache.shared.regex(pattern, options: [.caseInsensitive]),
                   let m = rx.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)) else { continue }
             let group = m.numberOfRanges > 1 ? 1 : 0
             let hit = ns.substring(with: m.range(at: group))
@@ -769,7 +769,7 @@ struct VideoReaderView: View {
     /// encrypt：0 明文、1 escape、2 base64 后再 escape。url 不是直链（分享 ID / 需解析器）时返回 nil。
     static func macCMSPlayURL(in html: String, base: URL) -> String? {
         let pattern = #"(?:player_aaaa|player_data)\s*=\s*(\{[\s\S]*?\})\s*(?:;|</script>|\n)"#
-        guard let rx = try? NSRegularExpression(pattern: pattern),
+        guard let rx = RegexCache.shared.regex(pattern),
               let m = rx.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
               let r = Range(m.range(at: 1), in: html) else { return nil }
         let jsonText = String(html[r])
@@ -1102,7 +1102,7 @@ final class HeaderProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     /// #EXT-X-KEY / #EXT-X-MAP 的 URI="..." 里也可能是相对 key / init 段
     private func rewriteAttributeURIs(_ line: String, base: URL) -> String {
-        guard let rx = try? NSRegularExpression(pattern: "URI=\"([^\"]+)\"", options: []) else { return line }
+        guard let rx = RegexCache.shared.regex("URI=\"([^\"]+)\"", options: []) else { return line }
         let ns = line as NSString
         let matches = rx.matches(in: line, range: NSRange(location: 0, length: ns.length))
         var out = line as NSString

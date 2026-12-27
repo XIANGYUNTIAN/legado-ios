@@ -205,7 +205,7 @@ struct VideoPlayAsset {
     /// 补全 m3u8 中 #EXT-X-KEY / #EXT-X-MAP 的 URI="..." 相对地址。
     private static func resolveAttributeURIs(in line: String, base: URL?) -> String {
         guard let base = base,
-              let rx = try? NSRegularExpression(pattern: #"URI="([^"]+)""#, options: []) else { return line }
+              let rx = RegexCache.shared.regex(#"URI="([^"]+)""#, options: []) else { return line }
         let ns = line as NSString
         let matches = rx.matches(in: line, range: NSRange(location: 0, length: ns.length))
         var out = line as NSString

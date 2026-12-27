@@ -196,7 +196,7 @@ enum ChapterTitleMatcher {
     static func chapterNumber(_ s: String) -> Int? {
         let t = folded(s)
         func capture(_ pattern: String) -> String? {
-            guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+            guard let re = RegexCache.shared.regex(pattern) else { return nil }
             let ns = t as NSString
             guard let m = re.firstMatch(in: t, range: NSRange(location: 0, length: ns.length)),
                   m.numberOfRanges > 1, m.range(at: 1).location != NSNotFound else { return nil }

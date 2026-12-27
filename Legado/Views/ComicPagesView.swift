@@ -85,7 +85,7 @@ enum ComicPageDetector {
         }
 
         func collect(_ pattern: String, group: Int = 0) {
-            guard let rx = try? NSRegularExpression(pattern: pattern,
+            guard let rx = RegexCache.shared.regex(pattern,
                                                     options: .caseInsensitive) else { return }
             let ns = normalized as NSString
             for match in rx.matches(in: normalized,

@@ -5,5 +5,5 @@ set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$H/../.." && pwd)
 OUT=${TMPDIR:-/tmp}/title_align_harness
-swiftc -swift-version 5 "$ROOT/Legado/Services/ChapterTitleMatcher.swift" "$H/main.swift" -o "$OUT"
+swiftc -swift-version 5 "$ROOT/Legado/Services/RegexCache.swift" "$ROOT/Legado/Services/ChapterTitleMatcher.swift" "$H/main.swift" -o "$OUT"
 "$OUT"

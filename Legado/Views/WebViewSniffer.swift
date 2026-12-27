@@ -164,7 +164,7 @@ final class WebViewSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         self.startedAt = Date()
         self.sourceRegex = nil
         if let p = sourceRegexPattern, !p.isEmpty {
-            self.sourceRegex = try? NSRegularExpression(pattern: p)
+            self.sourceRegex = RegexCache.shared.regex(p)
         }
 
         let config = WKWebViewConfiguration()

@@ -104,7 +104,7 @@ final class RuleEngine {
 
     /// 正则规则求值，返回每次匹配的完整分组列表（per-element 用）
     func evaluateRegexMatches(_ pattern: String, content: String) -> [[String]] {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let regex = RegexCache.shared.regex(pattern) else { return [] }
         let ns = content as NSString
         var result: [[String]] = []
         let matches = regex.matches(in: content, range: NSRange(location: 0, length: ns.length))
@@ -261,7 +261,7 @@ final class RuleEngine {
         // 旧实现止于 `,{`，会把 `java.ajax(url + ',{"webView":true}')` 这类字符串里的选项截断成语法错误；
         // 地址规则的 `,{选项}` 已由 AnalyzeUrl 单独处理，这里与 legado 保持一致。
         let pattern = "<js>([\\w\\W]*?)</js>|@js:([\\w\\W]*)"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+        guard let regex = RegexCache.shared.regex(pattern) else {
             return [RuleSegment(mode: .plain, text: rule)]
         }
         let nsRule = rule as NSString
@@ -628,7 +628,7 @@ final class RuleEngine {
 
     /// `{$.a}` 模板回填（花括号内为 JSONPath，可嵌套中括号）
     static func fillJsonTemplate(_ template: String, resolve: (String) -> String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"\{(\$\.[^{}]+?)\}"#) else { return template }
+        guard let regex = RegexCache.shared.regex(#"\{(\$\.[^{}]+?)\}"#) else { return template }
         let ns = template as NSString
         var output = ""
         var cursor = 0
@@ -672,12 +672,12 @@ final class RuleEngine {
             replacement, input: input, content: content, substituteGroups: false
         )
         // 用 NSRegularExpression 自身统计捕获组（旧的手写计数多减了 1，`##(\d+)##$1` 的 $1 被转义成字面量）
-        let groupCount = (try? NSRegularExpression(pattern: pattern))?.numberOfCaptureGroups ?? capturingGroupCount(pattern)
+        let groupCount = (RegexCache.shared.regex(pattern))?.numberOfCaptureGroups ?? capturingGroupCount(pattern)
         let template = safeReplacementTemplate(filledReplacement, groupCount: groupCount)
 
         func replace(_ text: String) -> String {
             // legado replaceRegex：正则非法时按字面量替换（runCatching.onFailure 分支）
-            guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            guard let regex = RegexCache.shared.regex(pattern) else {
                 if firstOnly, let range = text.range(of: pattern) {
                     return text.replacingCharacters(in: range, with: filledReplacement)
                 }
@@ -1015,7 +1015,7 @@ final class RuleEngine {
 
         // $1..$99 正则分组回填（makeUpRule：result 为 List 时按分组回填；
         // per-element 场景由调用方维护 lastRegexGroups）
-        if substituteGroups, let regex = try? NSRegularExpression(pattern: "\\$\\d{1,2}") {
+        if substituteGroups, let regex = RegexCache.shared.regex("\\$\\d{1,2}") {
             let matches = regex.matches(in: output, range: NSRange(location: 0, length: (output as NSString).length))
             for match in matches.reversed() {
                 let current = output as NSString

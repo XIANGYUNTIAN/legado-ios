@@ -214,26 +214,10 @@ struct ReplaceRule: Codable, Identifiable, Equatable {
 
     // MARK: - 执行
 
-    /// 已编译正则缓存（按 pattern 字符串缓存；编辑规则改了 pattern 自然换 key，等于失效）。
-    /// NSCache 与 NSRegularExpression 都是线程安全的，可在后台线程使用。
-    private final class RegexBox {
-        let regex: NSRegularExpression?
-        init(_ regex: NSRegularExpression?) { self.regex = regex }
-    }
-
-    private static let regexCache: NSCache<NSString, RegexBox> = {
-        let cache = NSCache<NSString, RegexBox>()
-        cache.countLimit = 512
-        return cache
-    }()
-
-    /// 取（或编译并缓存）pattern 对应的正则；无效正则缓存为 nil，避免反复编译失败
+    /// 取（或编译并缓存）pattern 对应的正则；无效正则缓存为失败（nil），避免反复编译。
+    /// 走全局有界 LRU 缓存 RegexCache（线程安全，后台线程可用；改了 pattern 自然换 key）。
     static func compiledRegex(for pattern: String) -> NSRegularExpression? {
-        let key = pattern as NSString
-        if let box = regexCache.object(forKey: key) { return box.regex }
-        let regex = try? NSRegularExpression(pattern: pattern, options: [])
-        regexCache.setObject(RegexBox(regex), forKey: key)
-        return regex
+        RegexCache.shared.regex(pattern)
     }
 
     /// 本规则的已编译正则（非正则规则返回 nil）

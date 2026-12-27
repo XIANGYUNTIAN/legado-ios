@@ -189,8 +189,7 @@ struct BookSource: Codable, Identifiable, Equatable {
             let haystack = [bookSourceComment, searchUrl ?? "", exploreUrl ?? "", loginUrl ?? ""]
                 .joined(separator: "\n")
             // 只匹配到域名部分，避免把 JS 拼接符 / 引号裹进 URL
-            guard let rx = try? NSRegularExpression(
-                pattern: #"https?://[A-Za-z0-9\-._]+(?::\d+)?"#) else { return out }
+            guard let rx = RegexCache.shared.regex(#"https?://[A-Za-z0-9\-._]+(?::\d+)?"#) else { return out }
             let ns = haystack as NSString
             for m in rx.matches(in: haystack, range: NSRange(location: 0, length: ns.length)) {
                 add(ns.substring(with: m.range))

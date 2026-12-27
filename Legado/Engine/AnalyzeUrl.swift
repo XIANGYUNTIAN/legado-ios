@@ -188,8 +188,7 @@ enum AnalyzeUrl {
     /// result 初值：剥离 JS 标记后的规则串——部分书源（如 69书吧）写成 `<js>URL,{options};result;</js>`，
     /// 靠 result 初值取出地址（沿用旧实现的兼容行为）。
     static func evaluateJS(_ rule: String, key: String?, page: Int?, engine: RuleEngine) throws -> String {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"<js>([\w\W]*?)</js>|@js:([\w\W]*)"#, options: [.caseInsensitive]
+        guard let regex = RegexCache.shared.regex(#"<js>([\w\W]*?)</js>|@js:([\w\W]*)"#, options: [.caseInsensitive]
         ) else { return rule }
         let ns = rule as NSString
         let matches = regex.matches(in: rule, range: NSRange(location: 0, length: ns.length))
@@ -300,7 +299,7 @@ enum AnalyzeUrl {
     /// legado pagePattern `<a,b,c>`：取第 page 项（从 1 计），超出取最后一项。
     /// 仅处理含逗号、且不含代码 / JSON 特征字符的标记，避免误伤 XML body 与 JS 比较运算（参考小浣熊）。
     static func replacePageMarkers(_ text: String, page: Int) -> String {
-        guard text.contains("<"), let regex = try? NSRegularExpression(pattern: #"<([^<>]*?)>"#) else { return text }
+        guard text.contains("<"), let regex = RegexCache.shared.regex(#"<([^<>]*?)>"#) else { return text }
         var output = text
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
         for match in matches.reversed() {
@@ -332,7 +331,7 @@ enum AnalyzeUrl {
 
     /// 切出 `,{…}` 选项（legado paramPattern `\s*,\s*(?=\{)`，取第一个匹配）
     static func splitOptions(_ text: String) -> (String, String?) {
-        guard let regex = try? NSRegularExpression(pattern: #"\s*,\s*(?=\{)"#) else { return (text, nil) }
+        guard let regex = RegexCache.shared.regex(#"\s*,\s*(?=\{)"#) else { return (text, nil) }
         let ns = text as NSString
         guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else {
             return (text.trimmingCharacters(in: .whitespacesAndNewlines), nil)
