@@ -373,7 +373,7 @@ enum SMMedia {
             (a.play ? 1 : 0, a.eps) < (b.play ? 1 : 0, b.eps)
         }) else { return nil }
         let family = cands.filter { $0.shape == best.shape }
-        // 有声书目录可能分多段容器（1-50 / 51-100）且同形：同一父级下相邻的多组合并为一条线路
+        // 多线路：取文档顺序第一组
         let pick = family[0]
 
         let rule = playlistRule(items: pick.items, container: pick.container, doc: doc)
@@ -404,8 +404,12 @@ enum SMMedia {
                 + "已取\(names.count == family.count ? "「\(names[0])」" : "第 1 组")（\(chapters.count) 集）；其余：" + others.joined(separator: "、")
                 + "。换线路可把 chapterList 开头定位段的序号改掉（如 .0 → .1）。"
         }
-        let toc = SMTocAnalysis(rules: ["chapterList": listRuleStr, "chapterName": "text", "chapterUrl": "href"],
-                                chapters: chapters, score: score, note: note)
+        var rules = ["chapterList": listRuleStr, "chapterName": "text", "chapterUrl": "href"]
+        // 有声书目录常分页（每页 30 / 50 集）
+        if let next = SourceMakerCore.nextPageRule(doc: doc, pageURL: pageURL, exclude: Set(chapters.map { $0.url })) {
+            rules["nextTocUrl"] = next
+        }
+        let toc = SMTocAnalysis(rules: rules, chapters: chapters, score: score, note: note)
         return EpisodeAnalysis(toc: toc, lineCounts: counts, lineNames: names)
     }
 

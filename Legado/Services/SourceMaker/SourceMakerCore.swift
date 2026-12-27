@@ -456,6 +456,16 @@ enum SourceMakerCore {
                 let same = sibs.filter { s in
                     s.scope().contains { $0.tag == "a" && shape(resolve($0.attr("href"), base: pageURL)) == sh }
                 }
+                // 同一条目的两部分（封面链接 + 标题链接指向同一本书，如苹果CMS 的 .thumb / .detail）不算重复单元
+                let firstHrefs = same.compactMap { s in
+                    s.scope().first { $0.tag == "a" && shape(resolve($0.attr("href"), base: pageURL)) == sh }
+                        .map { resolve($0.attr("href"), base: pageURL) }
+                }
+                if same.count >= 2, Set(firstHrefs).count < same.count {
+                    level = p
+                    depth += 1
+                    continue
+                }
                 let rowish = rowTags.contains(e.tag) ? 1 : 0
                 let rank = same.count * 4 + rowish * 2 - depth
                 // 同数量时取更低层；单条结果时要求是「行」类元素

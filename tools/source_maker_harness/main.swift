@@ -34,9 +34,10 @@ struct FixtureFetcher: SMFetcher {
     }
 }
 
-func run(_ name: String, routes: [String: String], keyword: String = "斗罗大陆") async -> SMGeneratedSource {
-    let f = FixtureFetcher(dir: "\(fixtureDir)/\(name)", routes: routes)
-    let p = SourceMakerPipeline(fetcher: f)
+func run(_ name: String, routes: [String: String], keyword: String = "斗罗大陆", kind: SMContentKind = .text, dir: String? = nil) async -> SMGeneratedSource {
+    let f = FixtureFetcher(dir: "\(fixtureDir)/\(dir ?? name)", routes: routes)
+    var p = SourceMakerPipeline(fetcher: f)
+    p.kind = kind
     let g = await p.run(siteURL: "https://\(name).example.com/", keyword: keyword)
     print("[\(name)] \(g.siteName) 置信度 \(String(format: "%.2f", g.confidence))")
     print("  searchUrl: \(g.searchUrl)")
@@ -136,6 +137,95 @@ do {
     expect(parsed["n"] == nil, "AI 回复非字符串值应忽略")
     let sk = SourceMakerCore.skeleton(ch)
     expect(!sk.contains("<script") && sk.contains("chaptercontent"), "骨架去脚本且保留 id")
+}
+
+// ---------- 视频：苹果CMS（多线路 + encrypt=2）----------
+let vRoutes = ["/": "home.html", "/index.php/vod/search.html": "search.html", "/voddetail/1.html": "detail.html", "/vodplay/1-1-1.html": "play.html"]
+do {
+    let g = await run("v", routes: vRoutes, keyword: "庆余年", kind: .video)
+    expectEq(g.searchUrl, "/index.php/vod/search.html?wd={{key}}", "V searchUrl")
+    expect(g.kind.legadoType == 4, "V 类型应为 4")
+    expectEq(g.ruleToc["chapterList"], "class.stui-content__playlist.0@tag.a", "V 选集取第一条线路")
+    expect(g.stage(.toc)?.message.hasPrefix("12 集") == true, "V 应 12 集：\(g.stage(.toc)?.message ?? "")")
+    expect(g.notes.contains { $0.contains("2 组播放列表") && $0.contains("线路一") && $0.contains("8 集") }, "V 多线路说明：\(g.notes)")
+    expectEq(g.ruleContent["content"], SMMedia.macCMSRule, "V 正文规则=苹果CMS 解码")
+    expect(g.ruleContent["sourceRegex"] == nil, "V 静态可解时不写 sourceRegex")
+    expectEq(g.stage(.content)?.samples.first, "https://vod.cdn-example.com/20240101/abc/index.m3u8", "V encrypt=2 解码")
+    expect(g.stage(.content)?.message.hasPrefix("静态解析") == true, "V 静态解析：\(g.stage(.content)?.message ?? "")")
+    expect(g.failedStages.isEmpty, "V 全部阶段应通过：\(g.failedStages)")
+    expectEq(SMStageKind.content.title(for: .video), "媒体", "媒体阶段名")
+}
+do {
+    var r = vRoutes
+    r["/vodplay/1-1-1.html"] = "play_sniff.html"
+    let g = await run("vs", routes: r, keyword: "庆余年", kind: .video, dir: "v")
+    expectEq(g.ruleContent["content"], "@js:baseUrl", "VS 嗅探兜底正文规则")
+    expectEq(g.ruleContent["sourceRegex"], SMMedia.sourceRegex(.video), "VS sourceRegex")
+    expect(g.stage(.content)?.message.hasPrefix("需嗅探") == true, "VS 需嗅探：\(g.stage(.content)?.message ?? "")")
+    expect(g.notes.contains { $0.contains("内部 ID") && $0.contains("xxyun") }, "VS 线路 ID 说明")
+    expect(g.notes.contains { $0.contains("p,a,c,k,e,d") }, "VS 混淆脚本说明")
+}
+
+// ---------- 有声 ----------
+let aRoutes = ["/": "home.html", "/search.php": "search.html", "/book/7.html": "book.html", "/play/7_1.html": "play.html"]
+do {
+    let g = await run("au", routes: aRoutes, keyword: "鬼吹灯", kind: .audio)
+    expectEq(g.searchUrl, "/search.php?searchword={{key}}", "AU searchUrl")
+    expect(g.kind.legadoType == 1, "AU 类型应为 1")
+    expectEq(g.ruleToc["chapterList"], "id.playlist@tag.a", "AU 选集")
+    expectEq(g.ruleToc["nextTocUrl"], "text.下一页@href", "AU 选集翻页")
+    expect(g.stage(.toc)?.samples.first == "鬼吹灯 第001集", "AU 首集")
+    expectEq(g.ruleContent["content"], "id.jp_audio@src", "AU <audio src>")
+    expectEq(g.stage(.content)?.samples.first, "https://au.example.com/mp3/7/001.mp3", "AU 绝对地址")
+    expect(g.failedStages.isEmpty, "AU 全部阶段应通过：\(g.failedStages)")
+    expectEq(g.stage(.toc).map { _ in SMStageKind.toc.title(for: .audio) }, "选集", "选集阶段名")
+}
+do {
+    var r = aRoutes
+    r["/play/7_1.html"] = "play_js.html"
+    let g = await run("aj", routes: r, keyword: "鬼吹灯", kind: .audio, dir: "au")
+    expectEq(g.ruleContent["content"], SMMedia.jsVarRule("playUrl"), "AJ 脚本变量规则")
+    expectEq(g.stage(.content)?.samples.first, "https://audio.cdn-example.com/7/001.m4a?sign=abc", "AJ 反转义")
+}
+
+// ---------- 单元：媒体 ----------
+do {
+    let k = SMContentKind.video
+    func a(_ html: String, _ kind: SMContentKind = k) -> SMMediaAnalysis { SMMedia.analyzeMedia(html: html, pageURL: "https://x.example.com/play/1.html", kind: kind) }
+    var r = a(#"<video id="v" src="//cdn.x.com/a.mp4"></video>"#)
+    expect(r.method == .tag && r.mediaURL == "https://cdn.x.com/a.mp4" && r.rules["content"] == "id.v@src", "video src：\(r)")
+    r = a(#"<video class="vjs"><source src="/hls/1/index.m3u8" type="application/x-mpegURL"></video>"#)
+    expect(r.method == .tag && r.mediaURL == "https://x.example.com/hls/1/index.m3u8" && r.rules["content"] == "class.vjs@tag.source.0@src", "source src：\(r)")
+    r = a(#"<script>var player_data={"url":"https%3A%2F%2Fa.com%2F1.m3u8","encrypt":1,"from":"lz"};</script>"#)
+    expect(r.method == .maccms && r.mediaURL == "https://a.com/1.m3u8", "苹果CMS encrypt=1：\(r)")
+    r = a(#"<script>var player_aaaa={"url":"https:\/\/a.com\/2.mp4","encrypt":0}</script>"#)
+    expect(r.method == .maccms && r.mediaURL == "https://a.com/2.mp4", "苹果CMS encrypt=0：\(r)")
+    r = a(#"<script>var player_aaaa={"url":"zzzz","encrypt":3}</script>"#)
+    expect(r.method == .sniff && r.notes.contains { $0.contains("encrypt=3") } && r.rules["sourceRegex"] != nil, "苹果CMS 自定义加密 → 嗅探：\(r)")
+    r = a(#"<script>player.setup({file: "https://a.com/v/3.m3u8?t=1"});</script>"#)
+    expect(r.method == .jsVar && r.mediaURL == "https://a.com/v/3.m3u8?t=1" && r.rules["content"] == SMMedia.jsVarRule("file"), "JS 变量 file：\(r)")
+    r = a(#"<script>load("https:\/\/b.com\/x\/4.mp4");</script>"#)
+    expect(r.method == .regex && r.mediaURL == "https://b.com/x/4.mp4", "扩展名正则：\(r)")
+    r = a(#"<iframe src="https://jx.example.com/?url=https%3A%2F%2Fc.com%2F5.m3u8&amp;next=1"></iframe>"#)
+    expect(r.method == .iframeParam && r.mediaURL == "https://c.com/5.m3u8" && r.rules["content"] == SMMedia.iframeParamRule("url"), "iframe ?url=：\(r)")
+    r = a(#"<div id="p"><iframe id="pf" src="/player/9.html"></iframe></div>"#)
+    expect(r.method == .iframe && r.iframeURL == "https://x.example.com/player/9.html" && r.rules["content"] == "id.pf@src", "iframe：\(r)")
+    r = a(#"<script>var cfg={drm:{widevine:{url:"https://lic"}}}</script><div id="p"></div>"#)
+    expect(r.blocked?.contains("DRM") == true, "DRM 识别")
+    r = a("<div>本集为VIP会员专享，请开通VIP后收听</div>", .audio)
+    expect(r.method == .sniff && r.notes.contains { $0.contains("付费") }, "付费提示：\(r.notes)")
+    r = a(#"<audio src="https://a.com/1.mp4"></audio><script>var url="https://a.com/2.mp3"</script>"#, .audio)
+    expect(r.mediaURL == "https://a.com/1.mp4" || r.mediaURL == "https://a.com/2.mp3", "audio 标签兜底")
+    expect(SMMedia.isMediaURL("/a/b.M3U8?x=1", kind: .video) && !SMMedia.isMediaURL("/a/b.html", kind: .video) && SMMedia.isMediaURL("x.m4a", kind: .audio), "isMediaURL")
+    expectEq(SMMedia.jsUnescape("%u5E86%u4F59%u5E74%3A%2F"), "庆余年:/", "jsUnescape")
+    for (t, want) in [("第01集", true), ("EP12", true), ("01", true), ("正片", true), ("第一期", true), ("鬼吹灯 第001集", true),
+                      ("更新至第10集", false), ("首页", false), ("电视剧", false), ("HD中字", true)] {
+        expect(SMMedia.isEpisodeLike(t) == want, "isEpisodeLike(\(t)) 应为 \(want)")
+    }
+    // 单集电影：只有「正片」一个播放链接
+    let movie = #"<div class="info"><a href="/">首页</a></div><ul class="playlist"><li><a href="/vodplay/9-1-1.html">正片</a></li></ul>"#
+    let e = SMMedia.analyzeEpisodes(html: movie, pageURL: "https://x.example.com/voddetail/9.html")
+    expectEq(e?.toc.chapters.first?.title, "正片", "单集电影")
 }
 
 print(failures == 0 ? "source_maker_harness: \(checks) checks passed" : "source_maker_harness: \(failures)/\(checks) FAILED")
