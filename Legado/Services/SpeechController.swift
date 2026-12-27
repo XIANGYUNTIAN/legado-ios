@@ -55,6 +55,10 @@ final class SpeechController: NSObject, ObservableObject {
 
     // MARK: 数据源（由 ListeningSession 注入；阅读页在前台时经会话转给阅读页）
     var bookTitle = ""
+    /// 锁屏 / 控制中心「正在播放」封面（书封面；没有则不显示）
+    var artwork: MPMediaItemArtwork? {
+        didSet { updateNowPlaying() }
+    }
     var chapterCount = 0
     var chapterTitle: (Int) -> String = { _ in "" }
     /// 章节正文：nil 表示**加载失败**（暂停在该章，可重试）；空串表示本章无可读文本（跳到下一章）
@@ -534,6 +538,7 @@ final class SpeechController: NSObject, ObservableObject {
             info[MPNowPlayingInfoPropertyChapterNumber] = chapterIndex
             info[MPNowPlayingInfoPropertyChapterCount] = chapterCount
         }
+        if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import MediaPlayer
 import Combine
 import UIKit
 
@@ -111,6 +112,7 @@ final class ListeningSession: ObservableObject {
                chapter: Int, fromOffset offset: Int?) {
         // 与有声书播放互斥：开始朗读先停掉音频
         if AudioSession.shared.isActive { AudioSession.shared.stop() }
+        let previousBookID = self.book?.id
         if let current = self.book, current.id != book.id {
             if speech.isActive { speech.stop() }
             clear()
@@ -122,7 +124,19 @@ final class ListeningSession: ObservableObject {
         lastSavedOffset = -1
         speech.bookTitle = book.displayTitle
         speech.chapterCount = chapters.count
+        if previousBookID != book.id { speech.artwork = nil }
         speech.start(chapter: chapter, fromOffset: offset)
+        loadArtwork(for: book)
+    }
+
+    /// 锁屏「正在播放」封面：复用书架封面（CoverService / CoverImageCache，已缓存时几乎零开销）
+    private func loadArtwork(for book: Book) {
+        let bookID = book.id
+        Task { @MainActor [weak self] in
+            let (image, _) = await CoverService.shared.cover(for: book)
+            guard let self, self.book?.id == bookID, let image else { return }
+            self.speech.artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
     }
 
     /// 迷你条「关闭」
