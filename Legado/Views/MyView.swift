@@ -100,6 +100,13 @@ struct MyView: View {
                     .buttonStyle(.plain)
                     Divider().padding(.leading, 52)
                     NavigationLink {
+                        CacheSettingsView()
+                    } label: {
+                        menuRow(title: "缓存管理", systemImage: "internaldrive.fill", tint: .gray)
+                    }
+                    .buttonStyle(.plain)
+                    Divider().padding(.leading, 52)
+                    NavigationLink {
                         AboutView()
                     } label: {
                         menuRow(title: "关于", systemImage: "info.circle.fill", tint: .blue)

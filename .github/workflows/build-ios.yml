@@ -56,6 +56,9 @@ jobs:
       - name: Logic tests (auto cover name/author matching)
         run: bash tools/cover_match_harness/run.sh
 
+      - name: Logic tests (regex cache / chapter cache cap)
+        run: bash tools/regex_cache_harness/run.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

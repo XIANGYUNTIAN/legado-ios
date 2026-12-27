@@ -121,8 +121,16 @@ struct ContentView: View {
             JsJavaBridge.webViewPresenter = { url, title in
                 WebViewPresenter.shared.present(url: url, title: title)
             }
+            // 章节磁盘缓存：后台清理书架上已没有的书留下的目录，并按容量上限 LRU 清理（每次启动一次）
+            if !Self.didRunCacheMaintenance {
+                Self.didRunCacheMaintenance = true
+                ChapterCache.shared.scheduleLaunchMaintenance(books: bookStore.books)
+            }
         }
     }
+
+    /// 启动维护只跑一次（onAppear 可能多次触发）
+    @MainActor private static var didRunCacheMaintenance = false
 }
 
 extension ContentView {

@@ -273,8 +273,10 @@ final class BookStore: ObservableObject {
             }
         }
         for index in offsets { CoverService.shared.removeCover(for: books[index].id) }
+        let removed = offsets.map { books[$0] }
         books.remove(atOffsets: offsets)
         persist()
+        clearChapterCache(of: removed)
     }
 
     /// 批量删除：按 book.id 集合删除，并一并清理本地实体文件（书架视图勾选删除用）
@@ -287,8 +289,23 @@ final class BookStore: ObservableObject {
             }
         }
         for id in set { CoverService.shared.removeCover(for: id) }
+        let removed = books.filter { set.contains($0.id) }
         books.removeAll { set.contains($0.id) }
         persist()
+        clearChapterCache(of: removed)
+    }
+
+    /// 移出书架 / 换源后不再被引用的章节磁盘缓存：后台清掉（当前书源 + 换源记录里的原书源）。
+    /// 书架上仍有书指向同一书源 + bookUrl（重复加入、或换源后仍可「切回」的原书源）时保留那份缓存。
+    /// 换源只会丢掉「上上个」书源的缓存：上一个书源记在换源记录里，切回时仍可离线读。
+    private func clearChapterCache(of removed: [Book]) {
+        guard !removed.isEmpty else { return }
+        let stillUsed = Set(books.flatMap { ChapterCache.referencedHashes($0) })
+        let doomed = Set(removed.flatMap { ChapterCache.referencedHashes($0) }).subtracting(stillUsed)
+        guard !doomed.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for key in doomed { ChapterCache.shared.store.clear(key) }
+        }
     }
 
     /// ZIP / EPUB / DOCX 魔数判定（PK\x03\x04）
@@ -382,8 +399,10 @@ final class BookStore: ObservableObject {
         if let i = books.firstIndex(where: { $0.id == next.id }) {
             // 期间封面等可能被回填过：以书架上的最新值为底
             next.coverRemoteURL = books[i].coverRemoteURL ?? next.coverRemoteURL
+            let before = books[i]
             books[i] = next
             persist()
+            clearChapterCache(of: [before])
         }
         return next
     }
@@ -416,8 +435,10 @@ final class BookStore: ObservableObject {
         if rec.automatic { next.autoSwitchOptOut = true }
         PagePositionStore.shared.save(bookId: next.id, chapter: rec.chapterIndex, offset: rec.pageOffset ?? 0)
         if let i = books.firstIndex(where: { $0.id == next.id }) {
+            let before = books[i]
             books[i] = next
             persist()
+            clearChapterCache(of: [before])
         }
         return next
     }
