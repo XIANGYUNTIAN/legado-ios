@@ -269,6 +269,22 @@ jobs:
             --icon-url "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/altstore/icon.png" \
             --keep 10
           python3 -m json.tool distwt/altstore/source.json > /dev/null
+          # 国内镜像源：下载地址加 gh-proxy.com 前缀（源 JSON 仍走 raw.githubusercontent.com）
+          python3 - <<'PY'
+          import json
+          P = 'https://gh-proxy.com/'
+          s = json.load(open('distwt/altstore/source.json'))
+          s['name'] = '阅读（果）国内镜像'
+          s['identifier'] = s['identifier'] + '.cn'
+          s['subtitle'] = '阅读（果）自动更新源（国内镜像下载）'
+          fix = lambda u: u if u.startswith(P) else P + u
+          for a in s['apps']:
+              for v in a.get('versions', []):
+                  v['downloadURL'] = fix(v['downloadURL'])
+              if a.get('downloadURL'):
+                  a['downloadURL'] = fix(a['downloadURL'])
+          json.dump(s, open('distwt/altstore/source-cn.json', 'w'), ensure_ascii=False, indent=2)
+          PY
           git -C distwt add -A
           if git -C distwt diff --cached --quiet; then
             echo "source unchanged"
