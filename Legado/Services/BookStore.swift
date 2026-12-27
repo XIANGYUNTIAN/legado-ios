@@ -272,6 +272,7 @@ final class BookStore: ObservableObject {
                 try? FileManager.default.removeItem(at: documentsDir.appendingPathComponent(rel))
             }
         }
+        for index in offsets { CoverService.shared.removeCover(for: books[index].id) }
         books.remove(atOffsets: offsets)
         persist()
     }
@@ -285,6 +286,7 @@ final class BookStore: ObservableObject {
                 try? FileManager.default.removeItem(at: documentsDir.appendingPathComponent(rel))
             }
         }
+        for id in set { CoverService.shared.removeCover(for: id) }
         books.removeAll { set.contains($0.id) }
         persist()
     }
@@ -425,6 +427,31 @@ final class BookStore: ObservableObject {
         guard let i = books.firstIndex(where: { $0.id == bookID }) else { return }
         guard books[i].coverRemoteURL != url else { return }
         books[i].coverRemoteURL = url
+        persistDebounced()
+    }
+
+    /// 自动 / 手动取到封面后落盘：记录来源与地址，清掉失败记录
+    func setCoverResult(bookID: String, remoteURL: String?, origin: String) {
+        guard let i = books.firstIndex(where: { $0.id == bookID }) else { return }
+        if let remoteURL { books[i].coverRemoteURL = remoteURL }
+        books[i].coverOrigin = origin
+        books[i].coverFetchFailedAt = nil
+        persistDebounced()
+    }
+
+    /// 自动获取封面失败：记下时间，3 天内不再自动重试
+    func markCoverFetchFailed(bookID: String, at date: Date = Date()) {
+        guard let i = books.firstIndex(where: { $0.id == bookID }) else { return }
+        books[i].coverFetchFailedAt = date
+        persistDebounced()
+    }
+
+    /// 「恢复自动封面」：清掉手选来源与失败记录（远程地址也清掉，避免再次命中失效地址）
+    func resetCover(bookID: String) {
+        guard let i = books.firstIndex(where: { $0.id == bookID }) else { return }
+        books[i].coverOrigin = nil
+        books[i].coverFetchFailedAt = nil
+        books[i].coverRemoteURL = nil
         persistDebounced()
     }
 }

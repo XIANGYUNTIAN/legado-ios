@@ -134,3 +134,71 @@ final class EPUBReader {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+// MARK: - 内嵌封面（自动封面第一步：本地 EPUB 优先用书里自带的封面）
+
+extension EPUBReader {
+    /// 读取 EPUB 内嵌封面图片数据：EPUB3 cover-image → EPUB2 meta cover → guide 封面页里的图 →
+    /// 名字含 cover 的图片 → 第一张图片 → 第一章正文里的第一张图。取不到返回 nil。
+    static func coverImageData(from epubURL: URL) -> Data? {
+        guard let archive = try? ZipArchive.open(url: epubURL),
+              let containerEntry = archive.entry(named: "META-INF/container.xml"),
+              let containerXML = try? archive.readString(containerEntry),
+              let rootDoc = try? SwiftSoup.parse(containerXML),
+              let opfPath = try? rootDoc.select("rootfile").first()?.attr("full-path"), !opfPath.isEmpty,
+              let opfEntry = archive.entry(named: opfPath),
+              let opfXML = try? archive.readString(opfEntry),
+              let doc = try? SwiftSoup.parse(opfXML)
+        else { return nil }
+        let opfDir = (opfPath as NSString).deletingLastPathComponent
+
+        var manifest: [CoverMatcher.ManifestItem] = []
+        for item in (try? doc.select("manifest item").array()) ?? [] {
+            let href = (try? item.attr("href")) ?? ""
+            guard !href.isEmpty else { continue }
+            manifest.append(.init(id: (try? item.attr("id")) ?? "", href: href,
+                                  mediaType: (try? item.attr("media-type")) ?? "",
+                                  properties: (try? item.attr("properties")) ?? ""))
+        }
+        let metaCover = try? doc.select("meta[name=cover]").first()?.attr("content")
+        var guideHref = try? doc.select("guide reference[type=cover]").first()?.attr("href")
+        if guideHref?.isEmpty == true { guideHref = nil }
+
+        func read(_ href: String, relativeTo base: String) -> Data? {
+            let path = CoverMatcher.resolveZipPath(baseDir: base, href: href)
+            guard let e = archive.entry(named: path) ?? archive.entry(matching: { $0.lowercased() == path.lowercased() })
+            else { return nil }
+            return try? archive.readData(e)
+        }
+        func firstImageInPage(_ href: String) -> Data? {
+            let pagePath = CoverMatcher.resolveZipPath(baseDir: opfDir, href: href)
+            guard let e = archive.entry(named: pagePath), let html = try? archive.readString(e),
+                  let page = try? SwiftSoup.parse(html) else { return nil }
+            let pageDir = (pagePath as NSString).deletingLastPathComponent
+            for el in (try? page.select("img, image").array()) ?? [] {
+                for attr in ["src", "xlink:href", "href"] {
+                    if let src = try? el.attr(attr), !src.isEmpty, !src.hasPrefix("data:"),
+                       let d = read(src, relativeTo: pageDir), CoverMatcher.imageKind(d) != nil {
+                        return d
+                    }
+                }
+            }
+            return nil
+        }
+
+        // 封面页是 xhtml（guide 常见）：从页里取图
+        if let g = guideHref, !["jpg", "jpeg", "png", "gif", "webp"].contains((g as NSString).pathExtension.lowercased()),
+           let d = firstImageInPage(g) {
+            return d
+        }
+        if let href = CoverMatcher.epubCoverHref(manifest: manifest, metaCoverId: metaCover, guideCoverHref: guideHref),
+           let d = read(href, relativeTo: opfDir), CoverMatcher.imageKind(d) != nil {
+            return d
+        }
+        // 第一章正文里的第一张图
+        if let firstIdref = try? doc.select("spine itemref").first()?.attr("idref"),
+           let page = manifest.first(where: { $0.id == firstIdref }) {
+            return firstImageInPage(page.href)
+        }
+        return nil
+    }
+}

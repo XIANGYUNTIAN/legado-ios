@@ -53,6 +53,9 @@ jobs:
       - name: Logic tests (audio URL resolver / progress)
         run: bash tools/audio_resolver_harness/run.sh
 
+      - name: Logic tests (auto cover name/author matching)
+        run: bash tools/cover_match_harness/run.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

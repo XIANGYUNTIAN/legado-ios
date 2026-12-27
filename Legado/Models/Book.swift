@@ -109,6 +109,14 @@ struct Book: Identifiable, Codable, Equatable {
     var groupId: String?
     /// 下拉检查更新发现的新章节数（> 0 书架显示更新标记；从书架打开阅读后清零）
     var newChapterCount: Int = 0
+    /// 封面来源：embedded（EPUB/CBZ 内嵌）/ source（书源搜索）/ rule（封面规则）/ douban /
+    /// remote（书源给的原始地址）/ manual（「换封面」手选）/ photo（相册）。manual / photo 不会被自动覆盖
+    var coverOrigin: String?
+    /// 最近一次自动获取封面失败的时间（3 天内不再自动重试）；成功或手动换封面后清空
+    var coverFetchFailedAt: Date?
+
+    /// 用户手动指定的封面（自动获取不覆盖）
+    var coverLocked: Bool { coverOrigin == "manual" || coverOrigin == "photo" }
 
     var hasUpdate: Bool { newChapterCount > 0 }
 
@@ -128,6 +136,7 @@ struct Book: Identifiable, Codable, Equatable {
     case lastChapterTitle, totalChapterCount, originalSourceId, sourceSwitch, autoSwitchOptOut
     case latestChapterTitle
     case groupId, newChapterCount
+    case coverOrigin, coverFetchFailedAt
 }
 
     /// 显式成员初始化器（自定义 init(from:) 后合成成员初始化器被抑制，需手动补回）
@@ -197,5 +206,7 @@ struct Book: Identifiable, Codable, Equatable {
         latestChapterTitle = try? c.decodeIfPresent(String.self, forKey: .latestChapterTitle)
         groupId = try? c.decodeIfPresent(String.self, forKey: .groupId)
         newChapterCount = (try? c.decodeIfPresent(Int.self, forKey: .newChapterCount)) ?? 0
+        coverOrigin = try? c.decodeIfPresent(String.self, forKey: .coverOrigin)
+        coverFetchFailedAt = try? c.decodeIfPresent(Date.self, forKey: .coverFetchFailedAt)
     }
 }

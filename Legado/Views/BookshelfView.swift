@@ -43,6 +43,8 @@ struct BookshelfView: View {
 
     // 换源（长按书籍）
     @State private var switchingBook: Book? = nil
+    // 换封面（长按书籍）
+    @State private var coverBook: Book? = nil
 
     // 长按：书籍详情 / 缓存（打开阅读器并弹下载面板）/ 移出书架
     @State private var detailBook: Book? = nil
@@ -182,6 +184,13 @@ struct BookshelfView: View {
             }
         } message: {
             Text("创建后把所选书籍放进这个分组")
+        }
+        .sheet(item: $coverBook) { target in
+            ChangeCoverView(book: target)
+        }
+        .onAppear {
+            CoverAutoFetcher.shared.attach(bookStore: bookStore, sourceStore: sourceStore)
+            CoverAutoFetcher.shared.trigger(.shelfAppear)
         }
         .sheet(item: $switchingBook) { target in
             SourceSwitchView(book: target) { prepared in
@@ -501,6 +510,11 @@ struct BookshelfView: View {
             } label: {
                 Label("书籍详情", systemImage: "info.circle")
             }
+            Button {
+                coverBook = book
+            } label: {
+                Label("换封面", systemImage: "photo")
+            }
             if book.supportsRuleReading {
                 Button {
                     switchingBook = book
@@ -675,6 +689,7 @@ struct BookshelfView: View {
                     do {
                         let book = try await bookStore.importComicArchive(at: url)
                         showMessage("已导入漫画：《\(book.title)》（\(book.totalChapterCount ?? 1) 话）", false)
+                        CoverAutoFetcher.shared.trigger(.imported)
                     } catch {
                         showMessage("漫画导入失败：\(error.localizedDescription)", true)
                     }
@@ -708,6 +723,7 @@ struct BookshelfView: View {
                     data: data, suggestedName: name, ext: ext
                 )
                 showMessage("已导入：《\(book.title)》", false)
+                CoverAutoFetcher.shared.trigger(.imported)
             } catch {
                 showMessage(error.localizedDescription, true)
             }
@@ -859,6 +875,8 @@ extension BookshelfView {
 
     /// 下拉刷新：检查网络书最新章节（并发受限），结果用底部横幅提示
     fileprivate func refreshUpdates() async {
+        // 下拉刷新顺便补缺失封面（后台进行，不阻塞检查更新）
+        CoverAutoFetcher.shared.trigger(.pullToRefresh)
         guard !isCheckingUpdates else { return }
         let targets = visibleBooks.filter { $0.supportsRuleReading }
         guard !targets.isEmpty else {

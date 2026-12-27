@@ -21,6 +21,7 @@ struct BookDetailView: View {
     @State private var message: String? = nil
     @State private var showSourceSwitch = false
     @State private var showRemoveConfirm = false
+    @State private var showChangeCover = false
     @Environment(\.dismiss) private var dismiss
 
     /// 从阅读器顶栏打开（sheet）：只看信息，不放换源 / 开始阅读 / 移出书架（这些都在阅读器里），右上「完成」关闭
@@ -61,6 +62,8 @@ struct BookDetailView: View {
             Section {
                 HStack(alignment: .top, spacing: 16) {
                     BookCoverView(book: book, size: CGSize(width: 96, height: 134))
+                        .onTapGesture { if isOnShelf && !fromReader { showChangeCover = true } }
+                        .accessibilityHint(isOnShelf && !fromReader ? "点按换封面" : "")
                     VStack(alignment: .leading, spacing: 6) {
                         Text(book.displayTitle)
                             .font(.title3.weight(.bold))
@@ -140,6 +143,13 @@ struct BookDetailView: View {
                             .lineLimit(3)
                     }
                 }
+                if isOnShelf, !fromReader {
+                    Button {
+                        showChangeCover = true
+                    } label: {
+                        Label("换封面", systemImage: "photo")
+                    }
+                }
                 if canExport {
                     Button {
                         exportBook()
@@ -170,6 +180,9 @@ struct BookDetailView: View {
                     Button("完成") { dismiss() }
                 }
             }
+        }
+        .sheet(isPresented: $showChangeCover) {
+            ChangeCoverView(book: current)
         }
         .sheet(isPresented: $showSourceSwitch) {
             SourceSwitchView(book: current) { prepared in
