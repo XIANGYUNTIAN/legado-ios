@@ -355,7 +355,7 @@ struct VideoReaderView: View {
         let loader = await videoLoader()
         // 书源 header 可能是 `@js:` 动态生成：在引擎上求值一次，播放器防盗链头与抓取共用
         let headers = await loader.sourceHeaders()
-        await MainActor.run { evaluatedHeaders = headers }
+        await MainActor.run { evaluatedHeaders = headers.filter { $0.key != CookieStore.jarOffHeader } }
         let hasListRule = !(source.ruleToc?.chapterList?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
         guard hasListRule else {
             // 视频站书源大量没有 ruleToc：搜索结果的 bookUrl 本身就是播放页。
