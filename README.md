@@ -45,6 +45,19 @@ gh run download --repo <你的账号>/legado-ios --name Legado-unsigned-ipa
 
 ## 用你的 Apple ID 签名安装（AltStore / SideStore）
 
+### 推荐：添加 AltStore / SideStore 源（自动收到更新）
+
+在 SideStore 或 AltStore 的「源 / Sources」页点 +，填入：
+
+```
+https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/source.json
+```
+
+或在 iPhone Safari 打开：`sidestore://source?url=https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/source.json`（AltStore 把 `sidestore://` 换成 `altstore://`）。
+
+之后新构建会出现在「更新」里，一键覆盖安装（数据保留）。App 内 **我的 › 关于 › 检查更新** 也会提示新版本。
+发布机制：`main` 构建成功（或手动运行 build-ios-ipa 并勾选 `publish`）→ GitHub prerelease `build-<构建号>` 附 `Legado.ipa` → 更新 `dist` 分支的 `altstore/source.json`（保留最近 10 个版本）。
+
 ### AltStore（Windows，推荐）
 
 1. 安装 **iTunes** 与 **iCloud**（注意：必须是 Apple 官网版，不是 Microsoft Store 版）

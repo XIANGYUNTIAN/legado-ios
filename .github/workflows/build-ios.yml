@@ -2,6 +2,11 @@ name: build-ios-ipa
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "发布到 GitHub prerelease + AltStore/SideStore 源（dist 分支）"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -16,6 +21,10 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
+      min_os: ${{ steps.meta.outputs.min_os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -58,6 +67,9 @@ jobs:
 
       - name: Logic tests (regex cache / chapter cache cap)
         run: bash tools/regex_cache_harness/run.sh
+
+      - name: Logic tests (AltStore source parsing / update check)
+        run: bash tools/update_check_harness/run.sh
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -116,6 +128,18 @@ jobs:
           echo "=== main binary ==="
           lipo -info "$APP/Legado" || true
 
+      - name: Read app version
+        id: meta
+        run: |
+          PLIST="build/Legado.xcarchive/Products/Applications/Legado.app/Info.plist"
+          V=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")
+          B=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")
+          M=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$PLIST" 2>/dev/null || echo 17.0)
+          echo "version=$V build=$B minOS=$M"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "build=$B" >> "$GITHUB_OUTPUT"
+          echo "min_os=$M" >> "$GITHUB_OUTPUT"
+
       - name: Package IPA
         run: |
           rm -rf Payload Legado-IOS.ipa
@@ -134,3 +158,134 @@ jobs:
           name: Legado-IOS-ipa
           path: Legado-IOS.ipa
           if-no-files-found: error
+
+  # 发布：main 构建成功自动发布；其他分支需手动 workflow_dispatch 并勾选 publish
+  publish:
+    needs: build
+    if: >-
+      needs.build.result == 'success' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: altstore-publish
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+      BUILD: ${{ needs.build.outputs.build }}
+      MIN_OS: ${{ needs.build.outputs.min_os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: Legado-IOS-ipa
+          path: artifact
+
+      - name: Verify IPA layout
+        run: |
+          set -euo pipefail
+          test -n "$BUILD" && test -n "$VERSION"
+          mv artifact/Legado-IOS.ipa Legado.ipa
+          unzip -l Legado.ipa | awk '{print $4}' | grep -E '^Payload/[^/]+\.app/Info\.plist$'
+          echo "IPA ok: $(stat -c%s Legado.ipa) bytes, version $VERSION ($BUILD), minOS $MIN_OS"
+
+      - name: Release notes (commits since previous build tag)
+        run: |
+          set -euo pipefail
+          TAG="build-$BUILD"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          git fetch --tags --force
+          PREV=$(git tag -l 'build-*' | sed 's/^build-//' | grep -E '^[0-9]+$' | sort -n \
+                 | awk -v b="$BUILD" '$1 < b' | tail -1 || true)
+          if [ -n "$PREV" ] && git merge-base --is-ancestor "build-$PREV" HEAD 2>/dev/null; then
+            RANGE="build-$PREV..HEAD"; HEAD_LINE="自 build-$PREV 以来："
+          else
+            RANGE="-n 15 HEAD"; HEAD_LINE="最近提交："
+          fi
+          {
+            echo "$HEAD_LINE"
+            git log --no-merges --format='- %s' $RANGE | head -40
+          } > notes.md
+          cat notes.md
+          {
+            echo "阅读（果）$VERSION（$BUILD）· ${GITHUB_REF_NAME} @ ${GITHUB_SHA::7}"
+            echo
+            cat notes.md
+            echo
+            echo "安装：在 SideStore / AltStore 添加源 https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/altstore/source.json ，或直接下载 Legado.ipa 自签安装。"
+          } > release.md
+
+      - name: Create / replace prerelease
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG exists → replace"
+            gh release delete "$TAG" --cleanup-tag --yes
+          elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            git push origin ":refs/tags/$TAG"
+          fi
+          gh release create "$TAG" Legado.ipa \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "阅读（果）$VERSION（$BUILD）" \
+            --notes-file release.md
+          URL=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="Legado.ipa") | .url')
+          echo "asset: $URL"
+          test -n "$URL"
+          echo "IPA_URL=$URL" >> "$GITHUB_ENV"
+          echo "IPA_SIZE=$(stat -c%s Legado.ipa)" >> "$GITHUB_ENV"
+
+      - name: Update AltStore source (dist branch)
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin dist >/dev/null 2>&1; then
+            git fetch origin dist
+            git worktree add distwt origin/dist
+            git -C distwt checkout -B dist
+          else
+            git worktree add --detach distwt
+            git -C distwt checkout --orphan dist
+            git -C distwt rm -rfq .
+            printf '# dist\n\n自动发布分支：AltStore / SideStore 源。由 .github/workflows/build-ios.yml 的 publish 作业维护，请勿手改。\n\n源地址：https://raw.githubusercontent.com/%s/dist/altstore/source.json\n' "$GITHUB_REPOSITORY" > distwt/README.md
+          fi
+          mkdir -p distwt/altstore
+          cp Legado/Assets.xcassets/AppIcon.appiconset/AppIcon.png distwt/altstore/icon.png
+          python3 tools/altstore/make_source.py \
+            --source distwt/altstore/source.json \
+            --version "$VERSION" --build "$BUILD" \
+            --download-url "$IPA_URL" --size "$IPA_SIZE" --min-os "$MIN_OS" \
+            --notes-file notes.md \
+            --icon-url "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/altstore/icon.png" \
+            --keep 10
+          python3 -m json.tool distwt/altstore/source.json > /dev/null
+          git -C distwt add -A
+          if git -C distwt diff --cached --quiet; then
+            echo "source unchanged"
+          else
+            git -C distwt commit -qm "altstore: $VERSION ($BUILD) from ${GITHUB_REF_NAME}@${GITHUB_SHA::7}"
+            git -C distwt push origin dist
+          fi
+
+      - name: Check published URLs
+        run: |
+          set -euo pipefail
+          sleep 5
+          curl -sSfL -o /dev/null -w "ipa: %{http_code} %{size_download} bytes\n" "$IPA_URL"
+          curl -sSfL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/altstore/source.json?t=$(date +%s)" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); v=d["apps"][0]["versions"][0]; print("source latest:", v["buildVersion"], v["downloadURL"])'
+          {
+            echo "### 已发布 $VERSION（$BUILD）"
+            echo "- Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/$TAG"
+            echo "- IPA: $IPA_URL"
+            echo "- AltStore/SideStore 源: https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/altstore/source.json"
+          } >> "$GITHUB_STEP_SUMMARY"

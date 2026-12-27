@@ -229,6 +229,9 @@ enum AppInfo {
 
 struct AboutView: View {
     private let authorName = "小马哥"
+    @ObservedObject private var updater = AppUpdateChecker.shared
+    @State private var openFailedMessage: String?
+    @State private var copiedSource = false
 
     /// 当前已实现的能力（替代旧的「P0 骨架」进度与过时路线图）
     private struct Feature: Identifiable {
@@ -252,7 +255,8 @@ struct AboutView: View {
         Feature(icon: "checkmark.shield", text: "书源校验：失效 / 重复检测，二维码导入"),
         Feature(icon: "folder", text: "书架分组、筛选（在读 / 未读 / 有更新 / 本地）、下拉检查更新"),
         Feature(icon: "link", text: "外部导入：legado:// / yuedu:// 链接，文件 App 打开 TXT / EPUB / 书源 JSON"),
-        Feature(icon: "externaldrive.badge.icloud", text: "WebDAV / 本地文件备份恢复，阅读记录")
+        Feature(icon: "externaldrive.badge.icloud", text: "WebDAV / 本地文件备份恢复，阅读记录"),
+        Feature(icon: "arrow.down.app", text: "AltStore / SideStore 源：App 内检查更新、一键更新")
     ]
 
     var body: some View {
@@ -282,6 +286,8 @@ struct AboutView: View {
                     .foregroundStyle(.primary)
             }
 
+            updateSection
+
             Section("已实现功能") {
                 ForEach(features) { item in
                     Label(item.text, systemImage: item.icon)
@@ -309,5 +315,141 @@ struct AboutView: View {
             }
         }
         .navigationTitle("关于")
+        .task {
+            if case .idle = updater.state { await updater.check() }
+        }
+        .alert("无法打开", isPresented: Binding(
+            get: { openFailedMessage != nil },
+            set: { if !$0 { openFailedMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { }
+        } message: {
+            Text(openFailedMessage ?? "")
+        }
+    }
+
+    // MARK: 检查更新 / AltStore·SideStore 源
+
+    @ViewBuilder
+    private var updateSection: some View {
+        Section {
+            HStack {
+                Text("当前版本")
+                Spacer()
+                Text(AppInfo.versionText).foregroundStyle(.secondary)
+            }
+
+            Button {
+                Task { await updater.check() }
+            } label: {
+                HStack {
+                    Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                    Spacer()
+                    if updater.state == .checking { ProgressView() }
+                }
+            }
+            .disabled(updater.state == .checking)
+
+            switch updater.state {
+            case .idle, .checking:
+                EmptyView()
+            case .upToDate(let info):
+                Label(info.map { "已是最新（源里最新 \($0.version)（\($0.build)））" } ?? "已是最新",
+                      systemImage: "checkmark.circle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.green)
+            case .failed(let msg):
+                Label("检查失败：\(msg)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            case .available(let info):
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("发现新版本 \(info.version)（\(info.build)）", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(LGDesign.accent)
+                    let meta = [AppUpdateCore.sizeText(info.size), info.minOSVersion.map { "需 iOS \($0)+" }]
+                        .compactMap { $0 }.joined(separator: " · ")
+                    if !meta.isEmpty {
+                        Text(meta).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !info.notes.isEmpty {
+                        Text(info.notes)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(12)
+                    }
+                }
+                Button {
+                    openInstaller(scheme: "sidestore", fallback: "altstore", info: info)
+                } label: {
+                    Label("用 SideStore 更新", systemImage: "arrow.down.app")
+                }
+                Button {
+                    openInstaller(scheme: "altstore", fallback: "sidestore", info: info)
+                } label: {
+                    Label("用 AltStore 更新", systemImage: "arrow.down.app")
+                }
+                Link(destination: info.downloadURL) {
+                    Label("下载 IPA", systemImage: "square.and.arrow.down")
+                }
+            }
+        } header: {
+            Text("更新")
+        } footer: {
+            Text("新版本发布到 AltStore / SideStore 源。把源添加到 SideStore 或 AltStore 后，可在其中一键更新（覆盖安装，书架与设置保留）。")
+        }
+
+        Section {
+            Button {
+                openAddSource(primary: "sidestore", fallback: "altstore")
+            } label: {
+                Label("添加到 SideStore", systemImage: "plus.app")
+            }
+            Button {
+                openAddSource(primary: "altstore", fallback: "sidestore")
+            } label: {
+                Label("添加到 AltStore", systemImage: "plus.app")
+            }
+            Button {
+                UIPasteboard.general.string = AppUpdateConfig.sourceURLString
+                copiedSource = true
+            } label: {
+                Label(copiedSource ? "已复制源地址" : "复制源地址", systemImage: copiedSource ? "checkmark" : "doc.on.doc")
+            }
+            if let releases = URL(string: AppUpdateConfig.releasesPage) {
+                Link(destination: releases) {
+                    Label("全部版本（GitHub Releases）", systemImage: "list.bullet.rectangle")
+                }
+            }
+        } header: {
+            Text("添加到 AltStore / SideStore")
+        } footer: {
+            Text(verbatim: AppUpdateConfig.sourceURLString)
+                .font(.caption2)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func openInstaller(scheme: String, fallback: String, info: AppUpdateInfo) {
+        AppUpdateChecker.open([
+            AppUpdateCore.installURL(scheme: scheme, ipa: info.downloadURL),
+            AppUpdateCore.installURL(scheme: fallback, ipa: info.downloadURL)
+        ]) { ok in
+            if !ok {
+                openFailedMessage = "没有检测到 SideStore 或 AltStore。可以点「下载 IPA」手动安装。"
+            }
+        }
+    }
+
+    private func openAddSource(primary: String, fallback: String) {
+        AppUpdateChecker.open([
+            AppUpdateCore.addSourceURL(scheme: primary),
+            AppUpdateCore.addSourceURL(scheme: fallback)
+        ]) { ok in
+            if !ok {
+                UIPasteboard.general.string = AppUpdateConfig.sourceURLString
+                openFailedMessage = "没有检测到 SideStore 或 AltStore。源地址已复制，可在其中「源 › +」手动粘贴添加。"
+            }
+        }
     }
 }
