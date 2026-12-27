@@ -202,3 +202,20 @@ extension EPUBReader {
         return nil
     }
 }
+
+// MARK: - 元数据（导入时取书名 / 作者）
+
+extension EPUBReader {
+    /// 读取 OPF 的 dc:title / dc:creator（只读 container.xml + OPF 两个条目，不解压正文）
+    static func metadata(from epubURL: URL) -> (title: String?, author: String?) {
+        guard let archive = try? ZipArchive.open(url: epubURL),
+              let containerEntry = archive.entry(named: "META-INF/container.xml"),
+              let containerXML = try? archive.readString(containerEntry),
+              let rootDoc = try? SwiftSoup.parse(containerXML),
+              let opfPath = try? rootDoc.select("rootfile").first()?.attr("full-path"), !opfPath.isEmpty,
+              let opfEntry = archive.entry(named: opfPath),
+              let opfXML = try? archive.readString(opfEntry)
+        else { return (nil, nil) }
+        return BookMetadataParser.epubMetadata(opfXML: opfXML)
+    }
+}

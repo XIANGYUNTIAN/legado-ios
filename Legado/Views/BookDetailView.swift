@@ -22,6 +22,7 @@ struct BookDetailView: View {
     @State private var showSourceSwitch = false
     @State private var showRemoveConfirm = false
     @State private var showChangeCover = false
+    @State private var showEditInfo = false
     @Environment(\.dismiss) private var dismiss
 
     /// 从阅读器顶栏打开（sheet）：只看信息，不放换源 / 开始阅读 / 移出书架（这些都在阅读器里），右上「完成」关闭
@@ -132,6 +133,14 @@ struct BookDetailView: View {
                 if let size = book.fileSize {
                     LabeledContent("大小", value: ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
                 }
+                if let original = book.originalFileName, !original.isEmpty {
+                    LabeledContent("原始文件名") {
+                        Text(original)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                    }
+                }
                 if let p = book.fileRelativePath {
                     LabeledContent("本地文件", value: p)
                 }
@@ -148,6 +157,13 @@ struct BookDetailView: View {
                         showChangeCover = true
                     } label: {
                         Label("换封面", systemImage: "photo")
+                    }
+                }
+                if isOnShelf, !fromReader, book.isLocalFile {
+                    Button {
+                        showEditInfo = true
+                    } label: {
+                        Label("编辑书籍信息", systemImage: "pencil")
                     }
                 }
                 if canExport {
@@ -183,6 +199,9 @@ struct BookDetailView: View {
         }
         .sheet(isPresented: $showChangeCover) {
             ChangeCoverView(book: current)
+        }
+        .sheet(isPresented: $showEditInfo) {
+            EditBookInfoView(book: current)
         }
         .sheet(isPresented: $showSourceSwitch) {
             SourceSwitchView(book: current) { prepared in

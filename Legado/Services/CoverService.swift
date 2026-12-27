@@ -182,6 +182,14 @@ final class CoverService: ObservableObject {
         bump(bookID)
     }
 
+    /// 书名 / 作者改了：内存里的生成封面作废（下次按新书名重画），真实封面不动
+    func invalidateGenerated(_ bookID: String) {
+        guard generatedIDs.contains(bookID) else { return }
+        inMemory.removeObject(forKey: bookID as NSString)
+        generatedIDs.remove(bookID)
+        bump(bookID)
+    }
+
     /// 清掉某本书的「远程地址失败」标记（换封面后重新尝试）
     func clearRemoteFailure(_ bookID: String) { remoteFailedIDs.remove(bookID) }
 

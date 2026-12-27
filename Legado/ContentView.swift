@@ -194,7 +194,8 @@ extension ContentView {
                 let data = try Data(contentsOf: url)
                 let book = try await bookStore.importBook(data: data,
                                                           suggestedName: url.deletingPathExtension().lastPathComponent,
-                                                          ext: url.pathExtension.lowercased())
+                                                          ext: url.pathExtension.lowercased(),
+                                                          originalFileName: url.lastPathComponent)
                 if inInbox { try? FileManager.default.removeItem(at: url) }
                 openInMessage = "已导入：《\(book.title)》"
             }

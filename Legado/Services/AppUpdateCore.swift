@@ -17,6 +17,67 @@ enum AppUpdateConfig {
     /// 会被 AltStore/SideStore 改成 `com.legado.ios.<TEAMID>`，所以匹配源里的条目时用这个常量。
     static let bundleIdentifier = "com.legado.ios"
     static let releasesPage = "https://github.com/XIANGYUNTIAN/legado-ios/releases"
+    /// 国内镜像源：source-cn.json 里的 downloadURL 已带 gh-proxy.com 前缀（CI publish 作业生成）
+    static let mirrorPrefix = "https://gh-proxy.com/"
+    static let sourceCNURLString = mirrorPrefix + "https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/source-cn.json"
+    /// 「下载线路」设置的 UserDefaults 键（未设置时按地区 / 语言自动选）
+    static let downloadLineKey = "update.downloadLine"
+}
+
+/// 下载线路：GitHub 直连 / 国内镜像（gh-proxy.com）
+enum DownloadLine: String, CaseIterable, Identifiable {
+    case github
+    case mirror
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .github: return "GitHub"
+        case .mirror: return "国内镜像"
+        }
+    }
+
+    /// 读更新用的源 JSON 地址
+    var sourceURLString: String {
+        switch self {
+        case .github: return AppUpdateConfig.sourceURLString
+        case .mirror: return AppUpdateConfig.sourceCNURLString
+        }
+    }
+
+    var other: DownloadLine { self == .github ? .mirror : .github }
+
+    /// 默认线路：地区是中国大陆，或首选语言是简体中文 → 国内镜像；否则 GitHub
+    static func defaultLine(regionCode: String?, preferredLanguages: [String]) -> DownloadLine {
+        if regionCode?.uppercased() == "CN" { return .mirror }
+        if let first = preferredLanguages.first?.lowercased() {
+            if first.hasPrefix("zh-hans") || first == "zh-cn" || first.hasPrefix("zh-cn") || first == "zh" {
+                return .mirror
+            }
+        }
+        return .github
+    }
+
+    /// 已保存的设置；没保存过返回 nil
+    static func stored(_ raw: String?) -> DownloadLine? { raw.flatMap(DownloadLine.init(rawValue:)) }
+
+    /// 把任意下载地址换成本线路：镜像加 gh-proxy 前缀（只加一次），GitHub 去掉前缀
+    func apply(to url: URL) -> URL {
+        let s = url.absoluteString
+        let prefix = AppUpdateConfig.mirrorPrefix
+        let bare = s.hasPrefix(prefix) ? String(s.dropFirst(prefix.count)) : s
+        switch self {
+        case .github:
+            return URL(string: bare) ?? url
+        case .mirror:
+            // 只给 GitHub 域名加镜像前缀（别的地址原样）
+            guard let host = URL(string: bare)?.host?.lowercased(),
+                  host == "github.com" || host.hasSuffix(".github.com") || host.hasSuffix("githubusercontent.com")
+            else { return url }
+            return URL(string: prefix + bare) ?? url
+        }
+    }
 }
 
 struct AltSourceVersion: Codable, Equatable {

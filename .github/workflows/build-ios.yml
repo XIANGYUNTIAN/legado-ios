@@ -68,8 +68,14 @@ jobs:
       - name: Logic tests (regex cache / chapter cache cap)
         run: bash tools/regex_cache_harness/run.sh
 
-      - name: Logic tests (AltStore source parsing / update check)
+      - name: Logic tests (AltStore source parsing / update check / download line)
         run: bash tools/update_check_harness/run.sh
+
+      - name: Logic tests (local book title / author metadata parsing)
+        run: bash tools/book_meta_harness/run.sh
+
+      - name: Logic tests (release notes generator)
+        run: python3 tools/altstore/make_notes.py --self-test
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -206,15 +212,14 @@ jobs:
           git fetch --tags --force
           PREV=$(git tag -l 'build-*' | sed 's/^build-//' | grep -E '^[0-9]+$' | sort -n \
                  | awk -v b="$BUILD" '$1 < b' | tail -1 || true)
-          if [ -n "$PREV" ] && git merge-base --is-ancestor "build-$PREV" HEAD 2>/dev/null; then
-            RANGE="build-$PREV..HEAD"; HEAD_LINE="自 build-$PREV 以来："
+          if [ -n "$PREV" ] && git merge-base --is-ancestor "build-$PREV" HEAD 2>/dev/null \
+             && [ "$(git rev-parse "build-$PREV^{commit}")" != "$(git rev-parse HEAD)" ]; then
+            RANGE="build-$PREV..HEAD"
           else
-            RANGE="-n 15 HEAD"; HEAD_LINE="最近提交："
+            RANGE="-n 15 HEAD"
           fi
-          {
-            echo "$HEAD_LINE"
-            git log --no-merges --format='- %s' $RANGE | head -40
-          } > notes.md
+          # 简洁中文更新说明：只取 feat/fix/perf，去前缀与 scope，去重，最多 10 行（tools/altstore/make_notes.py）
+          git log --no-merges --format='%s' $RANGE | python3 tools/altstore/make_notes.py > notes.md
           cat notes.md
           {
             echo "阅读（果）$VERSION（$BUILD）· ${GITHUB_REF_NAME} @ ${GITHUB_SHA::7}"
@@ -222,6 +227,7 @@ jobs:
             cat notes.md
             echo
             echo "安装：在 SideStore / AltStore 添加源 https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/altstore/source.json ，或直接下载 Legado.ipa 自签安装。"
+            echo "国内网络：添加源 https://gh-proxy.com/https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/altstore/source-cn.json （下载经 gh-proxy.com 镜像）。"
           } > release.md
 
       - name: Create / replace prerelease
@@ -277,12 +283,16 @@ jobs:
           s['name'] = '阅读（果）国内镜像'
           s['identifier'] = s['identifier'] + '.cn'
           s['subtitle'] = '阅读（果）自动更新源（国内镜像下载）'
-          fix = lambda u: u if u.startswith(P) else P + u
+          fix = lambda u: u if (not u or u.startswith(P)) else P + u
+          if s.get('iconURL'):
+              s['iconURL'] = fix(s['iconURL'])
           for a in s['apps']:
               for v in a.get('versions', []):
                   v['downloadURL'] = fix(v['downloadURL'])
               if a.get('downloadURL'):
                   a['downloadURL'] = fix(a['downloadURL'])
+              if a.get('iconURL'):
+                  a['iconURL'] = fix(a['iconURL'])
           json.dump(s, open('distwt/altstore/source-cn.json', 'w'), ensure_ascii=False, indent=2)
           PY
           git -C distwt add -A
