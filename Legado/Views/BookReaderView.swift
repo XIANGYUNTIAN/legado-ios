@@ -1951,24 +1951,49 @@ struct BookReaderView: View {
     // MARK: - 本地阅读器
 
     /// 本地书籍章节提取：按格式分发给 LocalBookReader（txt / epub / pdf / docx / mobi / azw3）。
+    ///
+    /// 读文件、拆章与整本替换净化全部在后台执行（不占主线程，大 TXT + 多条正则规则时界面不卡）：
+    /// - 规则只取一次快照（ReplaceRuleStore.Applier），整本用同一组规则、同一顺序；
+    /// - 各章之间互不依赖，按 CPU 核数并行处理，结果按原下标写回，章节顺序与串行结果完全一致；
+    /// - 规则超时仍按 timeoutMillisecond 跳过并标红（与单章路径相同）。
     private func fetchLocalChapters(at url: URL) async throws -> [ReaderChapter] {
-        let raw = try await LocalBookReader.chapters(format: book.format, title: book.displayTitle, at: url)
-        // 本地书同样走替换净化（正文 + 勾选「标题」的规则作用于章节名）；整本替换放后台执行
+        let format = book.format
+        let displayTitle = book.displayTitle
         let bookName = book.title
-        return await Task.detached(priority: .userInitiated) { () -> [ReaderChapter] in
-            let store = ReplaceRuleStore.shared
-            return raw.map { chapter in
-                var copy = ReaderChapter(
-                    title: store.applyTitle(chapter.title, bookName: bookName),
-                    text: chapter.text, url: chapter.url, isVolume: chapter.isVolume,
-                    image: chapter.image, isImagePage: chapter.isImagePage
-                )
-                if let text = chapter.text, !text.isEmpty {
-                    copy.text = store.applyContent(text, bookName: bookName)
-                }
-                return copy
-            }
+        return try await Task.detached(priority: .userInitiated) { () -> [ReaderChapter] in
+            let raw = try await LocalBookReader.chapters(format: format, title: displayTitle, at: url)
+            return Self.applyReplaceRules(to: raw, bookName: bookName)
         }.value
+    }
+
+    /// 整本替换净化（后台线程调用；保持章节顺序）
+    nonisolated static func applyReplaceRules(to raw: [ReaderChapter], bookName: String) -> [ReaderChapter] {
+        let applier = ReplaceRuleStore.shared.applier(bookName: bookName)
+        guard !applier.isEmpty, !raw.isEmpty else { return raw }
+        func process(_ chapter: ReaderChapter) -> ReaderChapter {
+            var copy = ReaderChapter(
+                title: applier.title(chapter.title),
+                text: chapter.text, url: chapter.url, isVolume: chapter.isVolume,
+                image: chapter.image, isImagePage: chapter.isImagePage
+            )
+            if let text = chapter.text, !text.isEmpty {
+                copy.text = applier.content(text)
+            }
+            return copy
+        }
+        if raw.count < 4 { return raw.map(process) }
+        var output = raw
+        let lock = NSLock()
+        output.withUnsafeMutableBufferPointer { buffer in
+            let base = buffer
+            DispatchQueue.concurrentPerform(iterations: raw.count) { i in
+                let processed = process(raw[i])
+                lock.lock()
+                base[i] = processed
+                lock.unlock()
+            }
+        }
+        return output
     }
 
     // MARK: - 规则阅读器

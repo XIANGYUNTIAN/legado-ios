@@ -29,7 +29,7 @@ final class ReplaceRuleStore: ObservableObject {
     private let lock = NSLock()
 
     /// 预编译好的启用规则（正则只编译一次；规则增删改时重建）
-    private struct CompiledRule {
+    fileprivate struct CompiledRule {
         let rule: ReplaceRule
         let regex: NSRegularExpression?
     }
@@ -227,7 +227,7 @@ final class ReplaceRuleStore: ObservableObject {
     }
 
     /// 依次执行规则；单条规则超过 timeoutMillisecond 时跳过（保留上一步结果）并标记
-    private func run(_ rules: [CompiledRule], on text: String) -> String {
+    fileprivate func run(_ rules: [CompiledRule], on text: String) -> String {
         var output = text
         for item in rules {
             switch item.rule.applyWithBudget(to: output, regex: item.regex) {
@@ -240,6 +240,33 @@ final class ReplaceRuleStore: ObservableObject {
             }
         }
         return output
+    }
+
+    /// 一次性取出「作用于这本书」的规则快照，供整本批量净化使用（本地书打开 / 规则变化后重排）。
+    /// 快照在后台线程上多次、并发调用都安全：规则顺序与单章 applyContent / applyTitle 完全一致，
+    /// 但只做一次加锁与范围匹配，整本处理期间规则集合也不会中途变化。
+    struct Applier {
+        fileprivate let contentRules: [CompiledRule]
+        fileprivate let titleRules: [CompiledRule]
+        fileprivate unowned let store: ReplaceRuleStore
+
+        var isEmpty: Bool { contentRules.isEmpty && titleRules.isEmpty }
+
+        func content(_ text: String) -> String {
+            contentRules.isEmpty ? text : store.run(contentRules, on: text)
+        }
+
+        func title(_ text: String) -> String {
+            titleRules.isEmpty ? text : store.run(titleRules, on: text)
+        }
+    }
+
+    /// 任意线程可调用
+    func applier(bookName: String, sourceName: String? = nil, sourceUrl: String? = nil) -> Applier {
+        let active = activeRules(bookName: bookName, sourceName: sourceName, sourceUrl: sourceUrl)
+        return Applier(contentRules: active.filter { $0.rule.scopeContent },
+                       titleRules: active.filter { $0.rule.scopeTitle },
+                       store: self)
     }
 
     /// 净化正文

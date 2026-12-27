@@ -181,6 +181,8 @@ struct ReplaceRuleEditView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var rule: ReplaceRule
     @State private var sample = ""
+    /// 测试结果（后台计算：坏正则 / 长文本不卡输入框）
+    @State private var samplePreview = ""
 
     init(rule: ReplaceRule) {
         _rule = State(initialValue: rule)
@@ -237,11 +239,22 @@ struct ReplaceRuleEditView: View {
                 Section("测试") {
                     TextField("输入一段测试文字", text: $sample, axis: .vertical)
                     if !sample.isEmpty {
-                        Text(rule.apply(to: sample))
+                        Text(samplePreview)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
                 }
+            }
+            .task(id: "\(rule.pattern)\u{1}\(rule.replacement)\u{1}\(rule.isRegex)\u{1}\(rule.timeoutMillisecond)\u{1}\(sample)") {
+                // 输入防抖 + 后台执行（带 timeoutMillisecond 预算），主线程只写结果
+                guard !sample.isEmpty else { samplePreview = ""; return }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled else { return }
+                let snapshot = rule
+                let text = sample
+                let output = await Task.detached(priority: .userInitiated) { snapshot.apply(to: text) }.value
+                guard !Task.isCancelled else { return }
+                samplePreview = output
             }
             .navigationTitle(rule.pattern.isEmpty && rule.name.isEmpty ? "新建规则" : "编辑规则")
             .navigationBarTitleDisplayMode(.inline)
