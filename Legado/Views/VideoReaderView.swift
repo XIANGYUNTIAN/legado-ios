@@ -37,6 +37,10 @@ struct VideoReaderView: View {
     @State private var failureWatch: MediaAssetFactory.FailureWatch?
     /// 视频嗅探器（sourceRegex / webJs 链路）
     @State private var sniffer = WebViewSniffer()
+    /// 与文本阅读器同一套加载链路（按书持有一个引擎 / JSContext）
+    @State private var loader: ChapterLoader?
+    /// 引擎求值后的书源请求头（支持 `@js:` header）；未就绪时退回静态 JSON 解析
+    @State private var evaluatedHeaders: [String: String]?
 
     /// 手动全屏（全屏按钮）；横屏时自动全屏
     @State private var manualFullscreen = false
@@ -336,11 +340,28 @@ struct VideoReaderView: View {
 
     // MARK: - 目录与正文抓取
 
+    /// 与文本阅读器同一条加载链路（ChapterLoader）：AnalyzeUrl（`,{选项}` / POST / charset / webView）、
+    /// 书源 header（含 `@js:`）与 Cookie、ruleBookInfo.tocUrl、nextTocUrl 翻页、java.* 桥与 @put 变量，
+    /// 同一本书只用一个引擎 / JSContext。规则求值在 ChapterLoader 的后台队列执行，不占主线程。
+    @MainActor
+    private func videoLoader() -> ChapterLoader {
+        if let loader { return loader }
+        let created = ChapterLoader(book: book, source: source)
+        loader = created
+        return created
+    }
+
     private func loadToc() async {
-        guard let rules = source.ruleToc, !rules.isEmpty else {
+        let loader = await videoLoader()
+        // 书源 header 可能是 `@js:` 动态生成：在引擎上求值一次，播放器防盗链头与抓取共用
+        let headers = await loader.sourceHeaders()
+        await MainActor.run { evaluatedHeaders = headers }
+        let hasListRule = !(source.ruleToc?.chapterList?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+        guard hasListRule else {
             // 视频站书源大量没有 ruleToc：搜索结果的 bookUrl 本身就是播放页。
             // 降级为「单集」直接解析播放地址，而不是报错退出。
-            guard let single = resolveURL(book.bookUrl ?? "", base: source.bookSourceURL) else {
+            let raw = book.bookUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !raw.isEmpty else {
                 await MainActor.run {
                     errorMessage = "书源「\(source.bookSourceName)」缺少目录规则，且书籍没有可用的详情页地址"
                     isLoading = false
@@ -348,27 +369,25 @@ struct VideoReaderView: View {
                 return
             }
             await MainActor.run {
-                chapters = [ReaderChapter(title: book.displayTitle, text: nil, url: single.absoluteString)]
+                chapters = [ReaderChapter(title: book.displayTitle, text: nil,
+                                          url: ChapterLoader.absolutize(raw, base: source.bookSourceUrl))]
                 isLoading = false
             }
             await loadContent(index: 0)
             return
         }
-        guard let bookUrlStr = book.bookUrl,
-              let bookURL = resolveURL(bookUrlStr, base: source.bookSourceURL) else {
+        guard let bookUrlStr = book.bookUrl, !bookUrlStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             await MainActor.run {
                 errorMessage = "书籍缺少有效的 bookUrl"
                 isLoading = false
             }
             return
         }
-        var headers = sourceHeaders
-        if headers["Referer"] == nil && headers["referer"] == nil {
-            headers["Referer"] = bookURL.absoluteString
-        }
         do {
-            let html = try await NetworkService.shared.fetchText(from: bookURL, headers: headers)
-            let toc = try extractToc(html: html, rules: rules, base: bookURL)
+            let entries = try await loader.loadToc()
+            let toc = entries.map {
+                ReaderChapter(title: $0.title, text: nil, url: $0.url, isVolume: $0.isVolume, altUrls: $0.altUrls)
+            }
             guard !toc.isEmpty else {
                 await MainActor.run {
                     errorMessage = "未解析到目录（章节列表为空，可能站点结构已改版或被反爬拦截）"
@@ -396,10 +415,14 @@ struct VideoReaderView: View {
     private func loadContent(index: Int) async {
         guard chapters.indices.contains(index) else { return }
         let chapter = chapters[index]
-        // legado 章节 URL 可能带 `##$##,{webView:true}` 选项：剥离真实地址、解析 webView 标志。
-        // 命中 webView 标志 → 走 WebView 嗅探（对应 legado 的 webView 模式加载）。
+        let loader = await videoLoader()
+        // 章节地址可能带选项：legado `url,{"webView":true}` 或旧写法 `url##$##,{webView:true}`。
+        // 剥离真实地址、解析 webView 标志；命中 webView → 走 WebView 嗅探。
         let rawURL = chapter.url ?? ""
-        let (cleanURL, useWebViewForChapter) = Self.parseURLOption(rawURL)
+        let (legacyURL, legacyWebView) = Self.parseURLOption(rawURL)
+        let (cleanURL, optionText) = AnalyzeUrl.splitOptions(legacyURL)
+        let useWebViewForChapter = legacyWebView
+            || (optionText.map { AnalyzeUrl.parseOptions($0).webView } ?? false)
         guard let u = resolveURL(cleanURL, base: book.bookUrl.flatMap { URLSanitizer.sanitize($0) } ?? source.bookSourceURL) else {
             await MainActor.run {
                 errorMessage = "章节地址无效：\(rawURL)"
@@ -411,80 +434,75 @@ struct VideoReaderView: View {
             selectedQuality = nil
             errorMessage = nil
         }
+        // 形态一：目录里直接给出媒体直链（视频站常见），无须抓页面。
+        let chapterAsset = VideoPlayAsset.parse(cleanURL, base: u)
+        if !useWebViewForChapter, chapterAsset.isExplicitMediaURL {
+            await setAsset(applySourceHeaders(to: chapterAsset), base: u)
+            return
+        }
+        let nextUrl = chapters[safe: index + 1]?.url
+        // 每次求值前清掉该章节的旧意图，防止切集时沿用上一集地址。
+        VideoIntentStore.shared.clear(page: u.absoluteString)
         do {
-            var headers = sourceHeaders
-            if headers["Referer"] == nil && headers["referer"] == nil,
-               let ref = book.bookUrl.flatMap({ URLSanitizer.sanitize($0) })?.absoluteString {
-                headers["Referer"] = ref
-            }
-            // 形态一：目录里直接给出媒体直链（视频站常见），无须抓页面。
-            let chapterAsset = VideoPlayAsset.parse(cleanURL, base: u)
-            if !useWebViewForChapter, chapterAsset.isExplicitMediaURL {
-                await setAsset(applySourceHeaders(to: chapterAsset), base: u)
-                return
-            }
-            // 每次求值前清掉该章节的旧意图，防止切集时沿用上一集地址。
-            VideoIntentStore.shared.clear(page: u.absoluteString)
-            let html = try await NetworkService.shared.fetchText(from: u, headers: headers)
-            let engine = RuleEngine()
-            engine.setSource(source)
-            engine.setBook(book)
-            // 规则里的相对路径应以当前章节页为基准，而非书源首页。
-            engine.setBaseUrl(u.absoluteString)
-            // 书源 JS 常用 title / nextChapterUrl（如 cache.put(book.name+title, …) 区分集数）
-            engine.setChapter(title: chapter.title, nextUrl: chapters[safe: index + 1]?.url)
-            let contentRule = source.ruleContent?.content ?? ""
-            var raw = (try? engine.getString(contentRule, content: html)) ?? ""
+            // 抓取 + 正文规则求值走与文本阅读器相同的 ChapterLoader（地址选项 / header / Cookie / JS 桥一致）
+            let payload = try await loader.loadMediaPayload(
+                title: chapter.title, url: legacyURL, nextChapterUrl: nextUrl
+            )
+            let html = payload.html
+            let page = payload.pageURL
+            var raw = payload.raw
             // 「请刷新查看内容」类占位：legado 书源首次求值只种标记（cache.put），
             // 用户点「刷新」后第二次求值才 startBrowser / 返回地址。这里自动替用户刷新一次。
-            if VideoIntentStore.shared.peek(page: u.absoluteString) == nil,
+            if VideoIntentStore.shared.peek(page: page.absoluteString) == nil,
                ChallengeDetector.isRefreshPlaceholder(raw),
-               !VideoPlayAsset.parse(Self.parseURLOption(raw).url, base: u).isDirectMedia {
+               !VideoPlayAsset.parse(Self.parseURLOption(raw).url, base: page).isDirectMedia {
                 print("[video] 正文规则返回占位「\(raw.prefix(40))」，自动刷新求值一次")
-                let again = (try? engine.getString(contentRule, content: html)) ?? ""
+                let again = await loader.evaluateContentRule(html: html, pageURL: page,
+                                                             title: chapter.title, nextChapterUrl: nextUrl)
                 if !again.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { raw = again }
             }
 
             // v38：影视书源的播放地址常由 `java.startBrowser(url,title)` 的副作用传出，
             // 正文返回值只是 `<p>【刷新正文】播放</p>` 之类的提示 HTML。优先消费该意图，
-            // 否则无论正文解析怎么加固都拿不到地址。
-            if let intent = VideoIntentStore.shared.consume(page: u.absoluteString) {
+            // 否则无论正文解析怎么加固都拿不到地址。（意图按引擎 baseUrl = 实际页面地址记录）
+            if let intent = VideoIntentStore.shared.consume(page: page.absoluteString)
+                ?? VideoIntentStore.shared.consume(page: u.absoluteString) {
                 let (intentURL, _) = Self.parseURLOption(intent)
-                let intentAsset = VideoPlayAsset.parse(intentURL, base: u)
+                let intentAsset = VideoPlayAsset.parse(intentURL, base: page)
                 if intentAsset.isDirectMedia {
-                    await setAsset(applySourceHeaders(to: intentAsset), base: u)
+                    await setAsset(applySourceHeaders(to: intentAsset), base: page)
                     return
                 }
-                if let page = intentAsset.activeURL {
-                    await sniffAndResolve(chapterURL: page, fallback: intentAsset)
+                if let target = intentAsset.activeURL {
+                    await sniffAndResolve(chapterURL: target, fallback: intentAsset)
                     return
                 }
             }
 
-            // 正文规则结果也可能是「URL + ##$##,{webView:true}」形式（legado 同语义）
-            let (rawURLCandidate, rawWebView) = Self.parseURLOption(raw)
-            let parsed = VideoPlayAsset.parse(rawURLCandidate, base: u)
+            // 正文规则结果也可能是「URL + ##$##,{webView:true}」/「URL,{"webView":true}」形式（legado 同语义）
+            let (rawLegacy, rawLegacyWebView) = Self.parseURLOption(raw)
+            let (rawURLCandidate, rawOptions) = AnalyzeUrl.splitOptions(rawLegacy)
+            let rawWebView = rawLegacyWebView
+                || (rawOptions.map { AnalyzeUrl.parseOptions($0).webView } ?? false)
+            let parsed = VideoPlayAsset.parse(rawURLCandidate, base: page)
             if parsed.isDirectMedia {
-                await setAsset(applySourceHeaders(to: parsed), base: u)
+                await setAsset(applySourceHeaders(to: parsed), base: page)
                 return
             }
             // 兜底：Xvideos / Jable 这类站点把 m3u8 明文写在 script 里，正文规则用的是
             // `id.…@script.-3@all` 之类 iOS 未完整支持的抽取器，raw 为空或 JS 抛错。
             // 直接从页面文本里捞第一个媒体直链，避免白白走 15 秒 WebView 嗅探。
-            if let found = Self.firstMediaURL(in: html, base: u) {
-                let direct = VideoPlayAsset.parse(found, base: u)
-                await setAsset(applySourceHeaders(to: direct), base: u)
+            if let found = Self.firstMediaURL(in: html, base: page) {
+                let direct = VideoPlayAsset.parse(found, base: page)
+                await setAsset(applySourceHeaders(to: direct), base: page)
                 return
             }
             // 形态二：正文规则给出播放页 / 未给出直链。在线视频站多为 JS 动态加载，
             // 此时无论书源是否显式写了 sourceRegex / webJs，都走 WebView 嗅探。
-            // 旧实现只在「解析不出任何 URL」时才嗅探，播放页 URL 被 isPlayable 误判成
-            // 可播放并直接丢给 AVPlayer（黑屏），嗅探分支实际不可达。
-            // 正文规则给出的播放页 URL（没写 webView 选项时）也必须作为嗅探目标；
-            // v36 此时仍去嗅探章节详情页，而播放器实际在规则返回的那个页面上。
+            // 正文规则给出的播放页 URL（没写 webView 选项时）也必须作为嗅探目标。
             let sniffPage = (rawWebView || useWebViewForChapter)
-                ? (URLSanitizer.sanitize(rawURLCandidate) ?? u)
-                : (parsed.activeURL ?? u)
+                ? (URLSanitizer.sanitize(rawURLCandidate) ?? page)
+                : (parsed.activeURL ?? page)
             await sniffAndResolve(chapterURL: sniffPage, fallback: parsed)
         } catch {
             // 直连抓取被反爬拦下时，WebView 带完整浏览器环境仍可能拿到直链。
@@ -502,43 +520,6 @@ struct VideoReaderView: View {
                 || k == "cookie" || k == "authorization"
         }
         return extra.isEmpty ? a : a.mergingHeaders(extra)
-    }
-
-    /// 目录解析（逐元素求值 chapterList → chapterName / chapterUrl）
-    private func extractToc(html: String, rules: SourceRuleSet, base: URL) throws -> [ReaderChapter] {
-        let listRule = rules.chapterList ?? ""
-        let nameRule = rules.chapterName ?? ""
-        let urlRule = rules.chapterUrl ?? ""
-
-        let engine = RuleEngine()
-        engine.setSource(source)
-        engine.setBook(book)
-        engine.setBaseUrl(base.absoluteString)
-
-        var ruleError: String?
-        let items = BookListAnalyzer.items(rule: listRule, html: html, engine: engine, ruleError: &ruleError)
-        guard !items.isEmpty else {
-            if let ruleError { throw RuleError.ruleFailed(ruleError) }
-            return []
-        }
-
-        var result: [ReaderChapter] = []
-        for item in items {
-            let name = BookListAnalyzer.field(nameRule, item: item, engine: engine)
-            guard !name.isEmpty else { continue }
-            let urlRel = BookListAnalyzer.field(urlRule, item: item, engine: engine)
-            let resolved = resolveURL(urlRel, base: base)
-                ?? resolveURL(urlRel, base: source.bookSourceURL)
-                ?? URLSanitizer.sanitize(urlRel)
-            let isVolumeText = BookListAnalyzer.field(rules.isVolume, item: item, engine: engine)
-            result.append(ReaderChapter(
-                title: name,
-                text: nil,
-                url: resolved?.absoluteString,
-                isVolume: isVolumeText == "true" || isVolumeText == "1"
-            ))
-        }
-        return result
     }
 
     // MARK: - 播放控制
@@ -694,6 +675,12 @@ struct VideoReaderView: View {
 
     /// 书源 header 字段 → 请求头字典
     private var sourceHeaders: [String: String] {
+        if let evaluatedHeaders { return evaluatedHeaders }
+        return staticSourceHeaders
+    }
+
+    /// 书源 header 字段按静态 JSON 解析（`@js:` header 求值前的兜底）
+    private var staticSourceHeaders: [String: String] {
         guard let raw = source.header?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               let data = raw.data(using: .utf8),

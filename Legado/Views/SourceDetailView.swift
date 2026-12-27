@@ -69,7 +69,7 @@ struct SourceDetailView: View {
 
             Section {
                 NavigationLink {
-                    RuleTestView(presetRule: source.ruleContent?.content ?? "")
+                    RuleTestView(presetRule: source.ruleContent?.content ?? "", source: source)
                 } label: {
                     Label("规则测试台", systemImage: "wrench.and.screwdriver")
                 }

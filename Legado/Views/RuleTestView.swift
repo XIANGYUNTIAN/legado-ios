@@ -2,8 +2,14 @@ import SwiftUI
 
 /// 规则测试台：对应 Android 端 BookSourceDebugActivity 的最小可用版本。
 /// 支持 JSON / 正则 / CSS / XPath 四种模式，可直接验证书源规则是否正确。
+///
+/// 从书源详情进入时带上该书源：引擎经 ChapterLoader.makeEngine 按阅读链路同一配置创建
+/// （jsLib、header / Cookie、java.* 桥），`@js:` / `{{js}}` 规则的结果与阅读器一致；
+/// 求值在后台执行（JS 里的 java.ajax 等同步请求不会卡住界面）。
 struct RuleTestView: View {
     let presetRule: String
+    /// 所属书源（nil = 纯规则测试，无书源上下文）
+    var source: BookSource? = nil
 
     @State private var mode: TestMode = .json
     @State private var content = ""
@@ -11,6 +17,7 @@ struct RuleTestView: View {
     @State private var output = ""
     @State private var isError = false
     @State private var hitCount: Int?
+    @State private var running = false
 
     private enum TestMode: String, CaseIterable {
         case json = "JSON"
@@ -115,10 +122,15 @@ case .css: return "@css:ul.chapters li a@text"
             }
 
             Section {
-                Button("执行") {
+                Button {
                     run()
+                } label: {
+                    HStack {
+                        Text("执行")
+                        if running { Spacer(); ProgressView() }
+                    }
                 }
-                .disabled(rule.isEmpty || content.isEmpty)
+                .disabled(rule.isEmpty || content.isEmpty || running)
             }
 
             if !output.isEmpty {
@@ -150,31 +162,44 @@ case .css: return "@css:ul.chapters li a@text"
     }
 
     private func run() {
-        let engine = RuleEngine()
-        do {
-            switch mode {
-            case .json, .regex:
-                let values = try engine.getStringList(rule, content: content)
+        let mode = self.mode
+        let rule = self.rule
+        let content = self.content
+        let source = self.source
+        running = true
+        Task {
+            let result: Result<[String], Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    switch mode {
+                    case .json, .regex:
+                        let engine = ChapterLoader.makeEngine(source: source, book: nil)
+                        if let base = source?.bookSourceUrl { engine.setBaseUrl(base) }
+                        return .success(try engine.getStringList(rule, content: content))
+                    case .css, .xpath:
+                        // CSS / XPath 直接对 HTML 求值，返回命中列表
+                        return .success(try Self.evaluateCssXPath(rule, content: content))
+                    }
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch result {
+            case .success(let values):
                 output = values.joined(separator: "\n")
                 hitCount = values.count
                 isError = false
-            case .css, .xpath:
-                // CSS / XPath 直接对 HTML 求值，返回命中列表
-                let values = try evaluateCssXPath(rule, content: content)
-                output = values.joined(separator: "\n")
-                hitCount = values.count
-                isError = false
+            case .failure(let error):
+                output = error.localizedDescription
+                isError = true
+                hitCount = nil
             }
-        } catch {
-            output = error.localizedDescription
-            isError = true
-            hitCount = nil
+            running = false
         }
     }
 
     /// CSS / XPath 在此直接经 HtmlRuleEngine 求值（不经 RuleEngine 的链式包装），
     /// 便于在测试台观察原始命中结果。裸规则按 legado 默认语义 = CSS。
-    private func evaluateCssXPath(_ rule: String, content: String) throws -> [String] {
+    nonisolated private static func evaluateCssXPath(_ rule: String, content: String) throws -> [String] {
         let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         if lower.hasPrefix("@css:") || trimmed.hasPrefix("@@") {

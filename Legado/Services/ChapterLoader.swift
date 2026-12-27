@@ -69,10 +69,16 @@ final class ChapterLoader: @unchecked Sendable {
         let absolute = AnalyzeUrl.absoluteURL(base: source.bookSourceUrl, relative: bookPart)
         self.bookAbsolute = absolute
         self.tocBase = absolute
+        self.engine = Self.makeEngine(source: source, book: book)
+    }
+
+    /// 阅读链路统一的引擎配置：书源（jsLib / header / 登录 Cookie / java.* 桥）+ 书（@put 变量持久化）。
+    /// 视频阅读器、规则测试台与文本阅读器都经这里创建引擎，保证同一书源规则求值结果一致。
+    static func makeEngine(source: BookSource?, book: Book?) -> RuleEngine {
         let engine = RuleEngine()
         engine.setSource(source)
         engine.setBook(book)
-        self.engine = engine
+        return engine
     }
 
     // MARK: - 引擎队列
@@ -433,6 +439,26 @@ final class ChapterLoader: @unchecked Sendable {
         }
         return MediaPayload(raw: raw.trimmingCharacters(in: .whitespacesAndNewlines),
                             html: html, pageURL: pageURL, headers: request.headers)
+    }
+
+    /// 书源请求头（含 `@js:` 动态 header，在引擎队列上求值一次并缓存）。不含 Referer。
+    func sourceHeaders() async -> [String: String] {
+        (try? await onEngine { [weak self] e -> [String: String] in
+            guard let self else { return [:] }
+            return self.baseHeaders(e)
+        }) ?? [:]
+    }
+
+    /// 对已抓取的正文页再求值一次正文规则（视频源「请刷新」占位：第二次求值才 startBrowser / 返回地址）。
+    /// 与 loadMediaPayload 用同一引擎（同一 JSContext、同一 @put 变量 / cache）。
+    func evaluateContentRule(html: String, pageURL: URL, title: String, nextChapterUrl: String?) async -> String {
+        let contentRule = source.ruleContent?.content ?? ""
+        return (try? await onEngine { e -> String in
+            e.resetTransientState()
+            e.setBaseUrl(pageURL.absoluteString)
+            e.setChapter(title: title, nextUrl: nextChapterUrl)
+            return (try? e.getString(contentRule, content: html)) ?? ""
+        }) ?? ""
     }
 
     /// 正文多页抓取：首页 → 视频 / 漫画判定 → nextContentUrl 拼接 → 清洗 → replaceRegex → 替换规则
