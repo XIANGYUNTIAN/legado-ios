@@ -195,6 +195,7 @@ jobs:
           test -n "$BUILD" && test -n "$VERSION"
           mv artifact/Legado-IOS.ipa Legado.ipa
           unzip -l Legado.ipa | awk '{print $4}' | grep -E '^Payload/[^/]+\.app/Info\.plist$'
+          unzip -p Legado.ipa 'Payload/Legado.app/Info.plist' > app-Info.plist
           echo "IPA ok: $(stat -c%s Legado.ipa) bytes, version $VERSION ($BUILD), minOS $MIN_OS"
 
       - name: Release notes (commits since previous build tag)
@@ -264,7 +265,7 @@ jobs:
             --source distwt/altstore/source.json \
             --version "$VERSION" --build "$BUILD" \
             --download-url "$IPA_URL" --size "$IPA_SIZE" --min-os "$MIN_OS" \
-            --notes-file notes.md \
+            --notes-file notes.md --info-plist app-Info.plist \
             --icon-url "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/altstore/icon.png" \
             --keep 10
           python3 -m json.tool distwt/altstore/source.json > /dev/null

@@ -6,7 +6,7 @@ usage: make_source.py --source altstore/source.json --version 1.0.0 --build 34 \
          --icon-url URL [--keep 10]
 现有 source.json 里的 versions 会保留（同 buildVersion 覆盖），按 build 倒序只留最近 --keep 个。
 """
-import argparse, datetime, json, os
+import argparse, datetime, json, os, plistlib
 
 BUNDLE_ID = "com.legado.ios"
 REPO = "XIANGYUNTIAN/legado-ios"
@@ -22,6 +22,7 @@ def main():
     ap.add_argument("--notes-file")
     ap.add_argument("--icon-url", required=True)
     ap.add_argument("--keep", type=int, default=10)
+    ap.add_argument("--info-plist", help="IPA 里的 Info.plist：自动填 appPermissions.privacy（AltStore 2.0 会核对）")
     a = ap.parse_args()
 
     notes = ""
@@ -61,6 +62,13 @@ def main():
     versions = versions[: a.keep]
     latest = versions[0]
 
+    privacy = {"NSCameraUsageDescription": "用于扫描书源二维码"}
+    if a.info_plist and os.path.exists(a.info_plist):
+        with open(a.info_plist, "rb") as f:
+            info = plistlib.load(f)
+        privacy = {k: str(v) for k, v in sorted(info.items())
+                   if k.startswith("NS") and k.endswith("UsageDescription")}
+
     app = {
         "name": "阅读（果）",
         "bundleIdentifier": BUNDLE_ID,
@@ -78,9 +86,7 @@ def main():
         "versions": versions,
         "appPermissions": {
             "entitlements": [],
-            "privacy": {
-                "NSCameraUsageDescription": "用于扫描书源二维码",
-            },
+            "privacy": privacy,
         },
         # 旧版字段（AltStore 1.x / 早期 SideStore 只认这些）
         "version": latest["version"],
