@@ -379,6 +379,8 @@ enum SMMedia {
         var family = epFamily.isEmpty ? cands.filter { $0.shape == best.shape } : epFamily
         // 多线路：取文档顺序第一组；但若某组链接本身就是媒体直链（资源站 m3u8 线路），优先它（无需嗅探）
         var preferDirect = false
+        var pickedIndex = 0
+        var names = lineNames(doc: doc, count: family.count)
         if family.count > 1, let i = family.firstIndex(where: { c in
             c.items.allSatisfy { a in
                 let u = SourceMakerCore.resolve(a.attr("href"), base: pageURL)
@@ -386,7 +388,9 @@ enum SMMedia {
             }
         }), i > 0 {
             family.insert(family.remove(at: i), at: 0)
+            if names.count == family.count { names.insert(names.remove(at: i), at: 0) }
             preferDirect = true
+            pickedIndex = i
         }
         let pick = family[0]
 
@@ -409,13 +413,12 @@ enum SMMedia {
         let score = min(1, (chapters.count >= 2 ? 0.7 : 0.55) + 0.3 * likeRatio)
         var note: String?
         let counts = family.map { $0.items.count }
-        let names = lineNames(doc: doc, count: family.count)
         if family.count > 1 {
             let others = family.dropFirst().enumerated().map { i, c in
                 (names.count == family.count ? names[i + 1] : "第 \(i + 2) 组") + " \(c.items.count) 集"
             }
             note = "检测到 \(family.count) 组播放列表（线路）："
-                + "已取\(names.count == family.count ? "「\(names[0])」" : (preferDirect ? "链接即直链的那组" : "第 1 组"))（\(chapters.count) 集）；其余：" + others.joined(separator: "、")
+                + "已取\(names.count == family.count ? "「\(names[0])」" : "第 \(pickedIndex + 1) 组")\(preferDirect ? "（链接即直链，免嗅探）" : "")（\(chapters.count) 集）；其余：" + others.joined(separator: "、")
                 + "。换线路可把 chapterList 开头定位段的序号改掉（如 .0 → .1）。"
         }
         // 集名：链接文字带地址（「第01集$https://…」）而 title 是干净集名时用 title

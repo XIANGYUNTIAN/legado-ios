@@ -222,6 +222,18 @@ do {
                       ("更新至第10集", false), ("首页", false), ("电视剧", false), ("HD中字", true)] {
         expect(SMMedia.isEpisodeLike(t) == want, "isEpisodeLike(\(t)) 应为 \(want)")
     }
+    // 资源站：每集 <li><input><a title=集名>集名$地址</a><a javascript>报错</a></li>，分享页线路在前、m3u8 线路在后
+    func zyLine(_ cls: String, _ path: (Int) -> String) -> String {
+        "<div class=\"playlist \(cls)\">" + (1...6).map { i in
+            "<li><input type=checkbox value=\"x\"><a title=\"第0\(i)集\" href=\"\(path(i))\">第0\(i)集$\(path(i))</a><a href=\"javascript:;\">我要报错</a></li><hr>"
+        }.joined() + "<li><a href=\"/copy/all\">全选</a></li></div>"
+    }
+    let zy = "<h4>分享线路</h4>" + zyLine("share", { "https://v.cdn.example.com/share/\($0)abc" }) + "<h4>m3u8 线路</h4>" + zyLine("zym3u8", { "https://v.cdn.example.com/2025/\($0)/index.m3u8" })
+    let ze = SMMedia.analyzeEpisodes(html: zy, pageURL: "https://zy.example.com/detail/1.html")
+    expectEq(ze?.toc.rules["chapterList"], "class.zym3u8@tag.li!-1@tag.a.0", "资源站：取直链线路、去报错链接与尾行")
+    expectEq(ze?.toc.rules["chapterName"], "title", "资源站：集名用 title")
+    expectEq(ze.map { "\($0.toc.chapters.count) \($0.toc.chapters[0].title) \($0.toc.chapters[0].url)" }, "6 第01集 https://v.cdn.example.com/2025/1/index.m3u8", "资源站选集")
+    expect(ze?.toc.note?.contains("直链") == true, "资源站线路说明：\(ze?.toc.note ?? "nil") \(ze?.lineCounts ?? [])")
     // 单集电影：只有「正片」一个播放链接
     let movie = #"<div class="info"><a href="/">首页</a></div><ul class="playlist"><li><a href="/vodplay/9-1-1.html">正片</a></li></ul>"#
     let e = SMMedia.analyzeEpisodes(html: movie, pageURL: "https://x.example.com/voddetail/9.html")
