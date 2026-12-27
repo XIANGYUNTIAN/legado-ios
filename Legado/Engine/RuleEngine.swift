@@ -84,6 +84,79 @@ final class RuleEngine {
     /// 当前实例的变量快照（搜索阶段按结果 bookUrl 持久化用）
     var variableSnapshot: [String: String] { variables }
     func setBaseUrl(_ url: String?) { jsBridge.baseUrl = url ?? "" }
+
+    // MARK: - 发现控件 infoMap（legado-E InfoMap）
+
+    /// 发现 / 发现控件动作的 toast 回调
+    func setToastHandler(_ handler: ((String) -> Void)?) { jsBridge.toastHandler = handler }
+
+    /// 读取并清零 java.refreshExplore() 标记
+    func takeExploreRefreshRequest() -> Bool {
+        defer { jsBridge.exploreRefreshRequested = false }
+        return jsBridge.exploreRefreshRequested
+    }
+
+    /// infoMap 的 JS 实现：数据为自有可枚举属性（`infoMap['键']` 读写），方法挂在原型上不可枚举；
+    /// get() / get(k) / put / remove / putAll / set / clear / containsKey / size / isEmpty / keySet / save(秒, need) / saveNow()
+    private static let infoMapFactory = #"""
+if (typeof __lgMakeInfoMap === 'undefined') {
+  var __lgInfoMapMeta = { seconds: 0, need: null, snapshot: null };
+  var __lgMakeInfoMap = function(data){
+    function InfoMap(){}
+    var P = InfoMap.prototype;
+    function def(n, f){ Object.defineProperty(P, n, { value: f, enumerable: false, writable: true, configurable: true }); }
+    function str(v){ return v === null || v === undefined ? v : String(v); }
+    def('get', function(k){ if (arguments.length === 0) return this; var v = Object.prototype.hasOwnProperty.call(this, k) ? this[k] : undefined; return v === undefined ? null : v; });
+    def('put', function(k, v){ var old = this.get(k); this[String(k)] = str(v); return old; });
+    def('remove', function(k){ var old = this.get(k); delete this[String(k)]; return old; });
+    def('putAll', function(o){ if (o) { for (var k in o) { if (Object.prototype.hasOwnProperty.call(o, k) && typeof o[k] !== 'function') this[k] = str(o[k]); } } });
+    def('clear', function(){ for (var k in this) { if (Object.prototype.hasOwnProperty.call(this, k)) delete this[k]; } });
+    def('set', function(o){ this.clear(); this.putAll(o); });
+    def('containsKey', function(k){ return Object.prototype.hasOwnProperty.call(this, String(k)); });
+    def('size', function(){ return Object.keys(this).length; });
+    def('isEmpty', function(){ return Object.keys(this).length === 0; });
+    def('keySet', function(){ return Object.keys(this); });
+    def('toJSON', function(){ var o = {}; for (var k in this) { if (Object.prototype.hasOwnProperty.call(this, k)) o[k] = this[k]; } return o; });
+    def('save', function(sec, need){ __lgInfoMapMeta.seconds = Number(sec) || 0; __lgInfoMapMeta.need = (need === undefined) ? true : !!need; });
+    def('saveNow', function(){ __lgInfoMapMeta.snapshot = JSON.parse(JSON.stringify(this.toJSON())); });
+    var m = new InfoMap();
+    if (data) { for (var k in data) { if (Object.prototype.hasOwnProperty.call(data, k)) m[k] = str(data[k]); } }
+    __lgInfoMapMeta = { seconds: 0, need: null, snapshot: null };
+    return m;
+  };
+  var __lgInfoMapDump = function(){
+    var src = (typeof infoMap !== 'undefined' && infoMap) ? infoMap : {};
+    var o = {};
+    for (var k in src) { if (Object.prototype.hasOwnProperty.call(src, k) && typeof src[k] !== 'function' && src[k] !== undefined) o[k] = (src[k] === null) ? null : String(src[k]); }
+    return JSON.stringify({ map: o, seconds: __lgInfoMapMeta.seconds, need: __lgInfoMapMeta.need, snapshot: __lgInfoMapMeta.snapshot });
+  };
+}
+"""#
+
+    /// 把发现控件值装进本引擎的 JS 全局 `infoMap`（URL 模板 `{{infoMap['键']}}`、分类 / 动作 JS 都能读写）
+    func setExploreInfoMap(_ map: [String: String]) {
+        #if canImport(JavaScriptCore)
+        guard let context = jsContext else { return }
+        context.evaluateScript(Self.infoMapFactory)
+        let data = (try? JSONSerialization.data(withJSONObject: map)) ?? Data("{}".utf8)
+        let json = String(data: data, encoding: .utf8) ?? "{}"
+        context.evaluateScript("var infoMap = __lgMakeInfoMap(\(json));")
+        context.exception = nil
+        #endif
+    }
+
+    /// 读回 infoMap（未装过返回 nil）
+    func exploreInfoMapState() -> ExploreInfoMapState? {
+        #if canImport(JavaScriptCore)
+        guard let context = jsContext,
+              let fn = context.objectForKeyedSubscript("__lgInfoMapDump"), !fn.isUndefined,
+              let json = fn.call(withArguments: [])?.toString() else { return nil }
+        context.exception = nil
+        return ExploreInfoMapState.decode(json)
+        #else
+        return nil
+        #endif
+    }
     func setChapter(title: String?, nextUrl: String?) {
         jsBridge.chapterTitle = title ?? ""
         jsBridge.nextChapterUrl = nextUrl ?? ""

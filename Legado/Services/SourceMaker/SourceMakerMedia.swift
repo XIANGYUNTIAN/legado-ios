@@ -59,12 +59,20 @@ enum SMMedia {
 
     static func exts(_ kind: SMContentKind) -> [String] { kind == .audio ? audioExts : videoExts }
 
-    /// legado sourceRegex（legado 整串 matches，本 App 部分匹配，两边都成立）
+    /// legado sourceRegex（legado 整串 matches，本 App 部分匹配，两边都成立）。
+    /// 除扩展名外也认无扩展名的 HLS：`/hls/…/无扩展名`、`/m3u8/…`、查询串声明格式（`index?type=m3u8`）、
+    /// `playlist` / `master` / `chunklist` 清单；分片（.ts / .m4s / .key）由嗅探器另行排除。
     static func sourceRegex(_ kind: SMContentKind) -> String {
-        ".*\\.(" + exts(kind).joined(separator: "|") + ")(\\?.*)?"
+        // 开头的否定前瞻排除解析器页（`jx.xx/?url=https://….m3u8` 是网页，不是媒体）
+        "^(?![^?#]*\\?(?:[^#]*&)?(?:url|src|vurl|v)=(?:https?|//|%2f|%3a))"
+            + ".*(?:\\.(?:" + exts(kind).joined(separator: "|") + ")(?:\\?.*)?"
+            + "|/hls/(?:[^?#]*/)?[^/?#.]+(?:\\?.*)?"
+            + "|/m3u8(?:[/?#].*)?"
+            + "|\\?(?:.*&)?(?:type|format|ext|fmt|output|t|f)=(?:m3u8|hls)(?:&.*)?"
+            + "|/(?:playlist|master|chunklist)(?:\\?.*)?)"
     }
 
-    /// 绝对或相对地址，路径以媒体扩展名结尾（m3u8 出现在路径任意处也算）
+    /// 绝对或相对地址，路径以媒体扩展名结尾（m3u8 出现在路径任意处也算），或形如无扩展名 HLS 清单
     static func isMediaURL(_ raw: String, kind: SMContentKind) -> Bool {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty, !s.contains("<"), !s.contains(" "), !s.lowercased().hasPrefix("blob:"),
@@ -72,8 +80,155 @@ enum SMMedia {
         let pathPart = s.split(separator: "?", maxSplits: 1).first.map(String.init) ?? s
         let path = (pathPart.split(separator: "#", maxSplits: 1).first.map(String.init) ?? pathPart).lowercased()
         if exts(kind).contains(where: { path.hasSuffix("." + $0) }) { return true }
-        return path.contains(".m3u8")
+        if path.contains(".m3u8") { return true }
+        return isHLSLike(s)
     }
+
+    // MARK: 嗅探判定（WebViewSniffer 与制作书源共用，纯逻辑进 harness）
+
+    /// 分片 / 密钥 / 静态资源：无论 sourceRegex 怎么写都不当媒体候选
+    static let sniffHardReject = [".ts", ".m4s", ".key", ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif",
+                                  ".webp", ".svg", ".avif", ".bmp", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+                                  ".ico", ".vtt", ".srt", ".ass", ".map", ".wasm"]
+    /// 网页 / 数据文件：无 sourceRegex、也没有 Content-Type 佐证时不当候选（有的站把 m3u8 伪装成 .txt / .json，
+    /// 这种靠 Content-Type 或 #EXTM3U 探测认出）
+    static let sniffSoftReject = [".html", ".htm", ".shtml", ".php", ".asp", ".aspx", ".jsp", ".json", ".txt", ".xml"]
+    static let sniffAudioExts = ["mp3", "m4a", "aac", "ogg", "flac", "wav", "opus"]
+
+    enum SniffClass: String, Sendable { case strong, weak, reject }
+
+    /// 拆出小写的 path / query（容忍相对地址）
+    static func pathAndQuery(_ raw: String) -> (path: String, query: String) {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hash = s.firstIndex(of: "#") { s = String(s[..<hash]) }
+        var query = ""
+        if let q = s.firstIndex(of: "?") {
+            query = String(s[s.index(after: q)...])
+            s = String(s[..<q])
+        }
+        if let scheme = s.range(of: "://") {
+            let rest = s[scheme.upperBound...]
+            s = rest.firstIndex(of: "/").map { String(rest[$0...]) } ?? "/"
+        }
+        return (s.lowercased(), query.lowercased())
+    }
+
+    /// 无扩展名的 HLS 清单：`/hls/xxx`、`/m3u8/xxx`、`…/index?type=m3u8`、`/playlist`、`/master`、`/chunklist`
+    static func isHLSLike(_ raw: String) -> Bool {
+        let (path, query) = pathAndQuery(raw)
+        let last = path.split(separator: "/").last.map(String.init) ?? ""
+        let lastExt = last.contains(".") ? String(last[last.index(after: last.lastIndex(of: ".")!)...]) : ""
+        if sniffHardReject.contains(where: { path.hasSuffix($0) }) { return false }
+        if path.contains("/m3u8/") || path.hasSuffix("/m3u8") || last.hasPrefix("m3u8") { return true }
+        // 查询串声明格式：index?type=m3u8、play?format=hls（解析器的 ?url=….m3u8 是网页，不算）
+        if query.range(of: "(^|&)(type|format|ext|fmt|output|t|f)=(m3u8|hls)(&|$)", options: .regularExpression) != nil { return true }
+        let manifestNames = ["playlist", "master", "chunklist", "index"]
+        let stem = lastExt.isEmpty ? last : String(last.dropLast(lastExt.count + 1))
+        if path.contains("/hls/") || path.hasPrefix("hls/") {
+            // /hls/ 下：无扩展名或清单名 → 清单；网页扩展名除外
+            if sniffSoftReject.contains(where: { path.hasSuffix($0) }) { return false }
+            return lastExt.isEmpty || manifestNames.contains(stem)
+        }
+        if ["playlist", "master", "chunklist"].contains(stem), lastExt.isEmpty || lastExt == "m3u8" { return true }
+        return false
+    }
+
+    /// 嗅探候选分级：strong = 明确媒体（扩展名 / 无扩展名 HLS）；weak = 可能是接口直链（/api/play?id=）；reject = 分片 / 静态资源
+    static func classifySniffURL(_ raw: String, includeAudio: Bool) -> SniffClass {
+        let (path, _) = pathAndQuery(raw)
+        if sniffHardReject.contains(where: { path.hasSuffix($0) }) { return .reject }
+        let strongExts = videoExts + (includeAudio ? sniffAudioExts : [])
+        if strongExts.contains(where: { path.hasSuffix("." + $0) }) { return .strong }
+        if path.contains(".m3u8") || isHLSLike(raw) { return .strong }
+        return .weak
+    }
+
+    /// 响应 Content-Type 是否为可播放媒体（HLS / DASH 清单、整段音视频；TS 分片除外）
+    static func isMediaContentType(_ contentType: String, includeAudio: Bool) -> Bool {
+        let t = contentType.lowercased().split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        guard !t.isEmpty else { return false }
+        if t.contains("mpegurl") || t == "application/dash+xml" || t == "application/vnd.apple.mpegurl" { return true }
+        if t == "video/mp2t" || t == "video/iso.segment" || t == "audio/mp2t" { return false }
+        if t.hasPrefix("video/") { return true }
+        if includeAudio, t.hasPrefix("audio/") { return true }
+        return false
+    }
+
+    /// 页面播放器要点击才开始加载（大播放按钮遮罩、无 src 的 video、poster 占位）
+    static func needsTapToPlay(_ html: String) -> Bool {
+        let l = html.lowercased()
+        let markers = ["vjs-big-play-button", "dplayer", "artplayer", "art-video-player", "prism-player", "xgplayer",
+                       "plyr", "jwplayer", "mejs__", "ckplayer", "aliplayer", "tcplayer", "点击播放", "点击收听",
+                       "class=\"play-btn", "class=\"btn-play", "click to play"]
+        if markers.contains(where: { l.contains($0) }) { return true }
+        // <video> 无 src 且无 autoplay：多半等用户点了才由脚本塞地址
+        if let rx = try? NSRegularExpression(pattern: "<video\\b([^>]*)>", options: [.caseInsensitive]) {
+            let ns = html as NSString
+            for m in rx.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+                let attrs = ns.substring(with: m.range(at: 1)).lowercased()
+                if !attrs.contains("src=") && !attrs.contains("autoplay") { return true }
+            }
+        }
+        return false
+    }
+
+    /// 自动点击播放（嗅探器每个 frame 注入；也是生成书源的 webJs 主体）：
+    /// 先点常见播放器的大播放按钮，没有再谨慎点 `[class*=play]`（跳过链接 / 列表 / 已点过的），最后 video 静音 play()。
+    /// `window.__lgAutoPlay(report)` 返回本次点击数；report(sel) 回报点了什么。
+    static let autoPlayCoreJS = #"""
+(function(){
+  if (window.__lgAutoPlay) return;
+  var SEL = ['.vjs-big-play-button','.dplayer-mobile-play','.dplayer-play-icon','.art-control-play','.art-state-play',
+    '.prism-big-play-btn','.xgplayer-start','.plyr__control--overlaid','.jw-display-icon-display','.jw-icon-display',
+    '.mejs__overlay-button','.ckplayer-play','.aliplayer-big-play','.vjs-play-control','.play-btn','.btn-play',
+    '.player-play','.video-play','.start-button','#start','#play','#playbtn','[aria-label="Play"]','[aria-label="播放"]','[title="播放"]'];
+  var SKIP = /playlist|play-?list|player-?list|display|playing|played|replay|autoplay|playback|play-?num|playcount|play-?count|plays\b|playtime|play-?info|player-?(box|wrap|container)/i;
+  function visible(el){ try { var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; } catch(e){ return true; } }
+  function navLink(el){
+    var a = el.closest ? el.closest('a[href]') : null; if (!a) return false;
+    var h = String(a.getAttribute('href') || '').trim().toLowerCase();
+    return !(h === '' || h === '#' || h.indexOf('javascript') === 0);
+  }
+  function click(el){
+    if (!el || el.__lgClicked || navLink(el)) return false;
+    el.__lgClicked = true;
+    try { el.click(); } catch(e){ try { el.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window})); } catch(e2){} }
+    return true;
+  }
+  window.__lgAutoPlay = function(report){
+    var n = 0;
+    for (var i = 0; i < SEL.length; i++) {
+      var els; try { els = document.querySelectorAll(SEL[i]); } catch(e){ continue; }
+      for (var j = 0; j < els.length; j++) { if (visible(els[j]) && click(els[j])) { n++; if (report) report(SEL[i]); } }
+    }
+    if (n === 0) {
+      var fuzzy = document.querySelectorAll('[class*="play"],[id*="play"]'), c = 0;
+      for (var k = 0; k < fuzzy.length && c < 3; k++) {
+        var el = fuzzy[k], tag = el.tagName;
+        if (tag === 'VIDEO' || tag === 'AUDIO' || tag === 'IFRAME' || tag === 'BODY' || tag === 'HTML' || tag === 'SOURCE') continue;
+        var name = String(el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className || '') + ' ' + String(el.id || '');
+        if (SKIP.test(name) || !visible(el)) continue;
+        if (el.querySelectorAll && el.querySelectorAll('a[href],li,video,iframe').length > 0) continue;
+        if (click(el)) { c++; n++; if (report) report('[class*=play]'); }
+      }
+    }
+    var vs = document.querySelectorAll('video,audio');
+    for (var v = 0; v < vs.length; v++) {
+      var m = vs[v];
+      try {
+        m.muted = true; m.setAttribute('playsinline', ''); m.setAttribute('webkit-playsinline', '');
+        if (m.paused) { var p = m.play(); if (p && p.catch) p.catch(function(){}); }
+      } catch(e){}
+    }
+    return n;
+  };
+})();
+"""#
+
+    /// 生成书源的 ruleContent.webJs：页面加载后分几次自动点播放（播放器初始化有先后），返回空串
+    ///（legado 嗅探链路忽略 webJs 返回值；本 App 嗅探器只采纳返回的 URL）。
+    static let tapToPlayWebJs: String = autoPlayCoreJS.trimmingCharacters(in: .whitespacesAndNewlines)
+        + "\n[300,1500,3500,6000].forEach(function(t){setTimeout(function(){try{window.__lgAutoPlay()}catch(e){}},t)});''"
 
     static func absolute(_ raw: String, base: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\/", with: "/")

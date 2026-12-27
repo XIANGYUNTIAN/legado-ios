@@ -59,6 +59,9 @@ jobs:
       - name: Logic tests (source maker heuristics)
         run: bash tools/source_maker_harness/run.sh
 
+      - name: Logic tests (discover explore kinds / flex layout / cache)
+        run: bash tools/explore_kind_harness/run.sh
+
       - name: Logic tests (audio URL resolver / progress)
         run: bash tools/audio_resolver_harness/run.sh
 

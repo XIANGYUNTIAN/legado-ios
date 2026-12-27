@@ -80,6 +80,8 @@ enum SourceMakerValidator {
 
     struct Result {
         var stages: [SMStageReport] = []
+        /// 复核时发现播放器要点击才加载、而书源还没写 webJs：建议写入的自动点播放脚本
+        var suggestedWebJs: String?
         var allOK: Bool { stages.count == SMStageKind.allCases.count && stages.allSatisfy { $0.ok } }
     }
 
@@ -184,6 +186,9 @@ enum SourceMakerValidator {
                 progress("复核：请求媒体地址…")
                 let check = await SourceMakerMediaProbe.check(url: found.url, headers: found.headers, kind: mediaKind)
                 add(.content, check.ok, "\(found.how) · \(check.summary)", [found.url.absoluteString, check.detail].filter { !$0.isEmpty })
+                if found.neededAutoPlay, (source.ruleContent?.webJs ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    result.suggestedWebJs = SMMedia.tapToPlayWebJs
+                }
             }
             return result
         }
@@ -216,6 +221,8 @@ enum SourceMakerMediaProbe {
         var url: URL
         var how: String
         var headers: [String: String]
+        /// 嗅探时自动点了播放按钮才出现媒体请求（书源应带 webJs 自动点播放）
+        var neededAutoPlay = false
     }
 
     enum Outcome {
@@ -259,8 +266,9 @@ enum SourceMakerMediaProbe {
         }()
         progress("复核：WebView 嗅探 \(target.host ?? "")…")
         let sniffed = await sniff(pageURL: target, headers: payload.headers, source: source, includeAudio: kind == .audio)
-        if let u = sniffed {
-            return .success(Found(url: u, how: "WebView 嗅探", headers: headers))
+        if let u = sniffed.url {
+            return .success(Found(url: u, how: sniffed.neededAutoPlay ? "WebView 嗅探（自动点击播放后出现）" : "WebView 嗅探",
+                                  headers: headers, neededAutoPlay: sniffed.neededAutoPlay))
         }
         var msg = "静态与 WebView 嗅探都没拿到\(kind == .audio ? "音频" : "视频")地址"
         if let pw = SMMedia.paywallHint(payload.html) { msg += "。" + pw }
@@ -270,17 +278,18 @@ enum SourceMakerMediaProbe {
     }
 
     @MainActor
-    private static func sniff(pageURL: URL, headers: [String: String], source: BookSource, includeAudio: Bool) async -> URL? {
-        await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+    private static func sniff(pageURL: URL, headers: [String: String], source: BookSource,
+                              includeAudio: Bool) async -> (url: URL?, neededAutoPlay: Bool) {
+        await withCheckedContinuation { (cont: CheckedContinuation<(url: URL?, neededAutoPlay: Bool), Never>) in
             let sniffer = WebViewSniffer()
             sniffer.sniff(pageURL: pageURL, headers: headers,
                           sourceRegexPattern: source.ruleContent?.sourceRegex,
                           webJs: source.ruleContent?.webJs,
                           includeAudio: includeAudio,
+                          detectByContentType: true,
                           timeout: 20) { urls in
                 // 闭包持有 sniffer，直到嗅探结束
-                _ = sniffer
-                cont.resume(returning: urls.first)
+                cont.resume(returning: (urls.first, sniffer.didNeedAutoPlay))
             }
         }
     }

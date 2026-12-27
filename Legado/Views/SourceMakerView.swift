@@ -71,7 +71,10 @@ final class SourceMakerModel: ObservableObject {
             }
             if g.stage(.search)?.ok == true {
                 let v = await SourceMakerValidator.run(source: source, keyword: kw, progress: progress)
-                await MainActor.run { model.verify = v }
+                await MainActor.run {
+                    model.verify = v
+                    model.applySuggestions(v)
+                }
             }
             await MainActor.run { model.running = false }
         }
@@ -90,6 +93,7 @@ final class SourceMakerModel: ObservableObject {
             }
             await MainActor.run {
                 model.verify = v
+                model.applySuggestions(v)
                 model.running = false
             }
         }
@@ -98,6 +102,20 @@ final class SourceMakerModel: ObservableObject {
     func cancel() {
         task?.cancel()
         running = false
+    }
+
+    /// 复核发现播放器要点击才加载：给草稿写 webJs（自动点播放），下次播放 / 导出都带上
+    @MainActor
+    func applySuggestions(_ v: SourceMakerValidator.Result) {
+        guard let js = v.suggestedWebJs, var d = draft else { return }
+        var content = d.ruleContent ?? SourceRuleSet()
+        guard (content.webJs ?? "").isEmpty else { return }
+        content.webJs = js
+        d.ruleContent = content
+        draft = d
+        generated?.ruleContent["webJs"] = js
+        generated?.notes.append("复核时播放器要点击才加载媒体：已自动写入 webJs（自动点击播放按钮并静音 play()）。")
+        log.append("已为书源写入 webJs：自动点击播放")
     }
 }
 

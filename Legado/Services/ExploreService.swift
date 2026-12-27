@@ -1,189 +1,51 @@
 import Foundation
 
-// MARK: - 发现分类（legado ExploreKind）
+// 分类模型 / 解析 / 布局 / 缓存等纯逻辑见 ExploreKindCore.swift（CI 逻辑测试覆盖）。
 
-/// 书源发现分类：对应 legado `ExploreKind(title, url, style)`。
-///
-/// exploreUrl 的三种写法（legado BookSource.exploreKinds）都解析成这个结构：
-/// - 多行 / `&&` 分隔的 `分类名::地址`；
-/// - JSON 数组 `[{"title":"…","url":"…","style":{…}}]`；
-/// - `@js:` / `<js>…</js>` 脚本，返回值为上面两种之一。
-/// url 为空（或 type 为 title）的条目是分组标题，不可点击。
-struct ExploreKind: Identifiable, Hashable {
-    /// 在分类列表中的序号（同名分类可能重复出现，序号保证 id 唯一）
-    let index: Int
-    let title: String
-    /// 分类地址规则（交给 AnalyzeUrl：{{page}} / <a,b> / ,{选项} / JS 均支持）
-    let url: String?
-    /// legado style.layout_flexBasisPercent（0~1），用于判断是否独占一行
-    let flexBasisPercent: Double?
+// MARK: - 分类缓存（内存 + 磁盘）
 
-    var id: Int { index }
-
-    /// 可点击进入书籍列表
-    var isNavigable: Bool {
-        guard let url else { return false }
-        return !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    /// 是否独占一行（legado 用 flexBasisPercent=1 表示整行）
-    var isFullWidth: Bool { (flexBasisPercent ?? 0) >= 0.95 }
-}
-
-/// 分组后的分类：标题（可为空）+ 可点击的分类
-struct ExploreKindSection: Identifiable {
-    let id: Int
-    let title: String?
-    let kinds: [ExploreKind]
-}
-
-// MARK: - 分类解析
-
-enum ExploreKindParser {
-
-    /// 解析非 JS 的分类文本（JSON 数组或 `分类::地址` 列表）
-    static func parse(_ text: String) -> [ExploreKind] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-        if trimmed.hasPrefix("["), let kinds = parseJSONArray(trimmed) {
-            return kinds
-        }
-        return parseLines(trimmed)
-    }
-
-    /// legado：`ruleStr.split("(&&|\n)+")`，每段按第一个 `::` 拆成「名称 / 地址」。
-    /// 只取第一个 `::`，地址中再出现的 `::`（如 JS 里的写法）原样保留。
-    static func parseLines(_ text: String) -> [ExploreKind] {
-        let normalized = text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .replacingOccurrences(of: "&&", with: "\n")
-        var result: [ExploreKind] = []
-        for rawLine in normalized.components(separatedBy: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty else { continue }
-            let title: String
-            let url: String?
-            if let range = line.range(of: "::") {
-                title = String(line[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-                let rest = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-                url = rest.isEmpty ? nil : rest
-            } else {
-                title = line
-                url = nil
-            }
-            guard !title.isEmpty || url != nil else { continue }
-            result.append(ExploreKind(index: result.count, title: title, url: url, flexBasisPercent: nil))
-        }
-        return result
-    }
-
-    /// JSON 数组（宽松：允许 JSON5 写法、数字 / 布尔值强转字符串）。返回 nil 表示不是合法 JSON 数组
-    static func parseJSONArray(_ text: String) -> [ExploreKind]? {
-        let data = Data(text.utf8)
-        var object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-        if object == nil {
-            object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed, .json5Allowed])
-        }
-        guard let array = object as? [Any] else { return nil }
-        var result: [ExploreKind] = []
-        for element in array {
-            guard let dict = element as? [String: Any] else { continue }
-            let title = stringValue(dict["title"]) ?? ""
-            var url = stringValue(dict["url"])?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if url?.isEmpty == true { url = nil }
-            // legado 新版 type：url（默认）/ title；text / select / button / toggle 为交互控件，暂不支持
-            let type = (stringValue(dict["type"]) ?? "url").lowercased()
-            if type == "title" {
-                url = nil
-            } else if type != "url" && !type.isEmpty {
-                continue
-            }
-            guard !title.isEmpty || url != nil else { continue }
-            var basis: Double?
-            if let style = dict["style"] as? [String: Any] {
-                basis = doubleValue(style["layout_flexBasisPercent"])
-            }
-            result.append(ExploreKind(index: result.count, title: title, url: url, flexBasisPercent: basis))
-        }
-        return result
-    }
-
-    /// 按分组标题切分为若干段：每个标题开启新段，标题前的分类归入无标题段
-    static func sections(_ kinds: [ExploreKind]) -> [ExploreKindSection] {
-        var sections: [ExploreKindSection] = []
-        var currentTitle: String?
-        var current: [ExploreKind] = []
-        var hasHeader = false
-        func flush() {
-            if !current.isEmpty || (hasHeader && !(currentTitle ?? "").isEmpty) {
-                sections.append(ExploreKindSection(id: sections.count, title: currentTitle, kinds: current))
-            }
-        }
-        for kind in kinds {
-            if kind.isNavigable {
-                current.append(kind)
-            } else {
-                flush()
-                currentTitle = kind.title
-                hasHeader = true
-                current = []
-            }
-        }
-        flush()
-        return sections
-    }
-
-    private static func stringValue(_ value: Any?) -> String? {
-        switch value {
-        case let s as String: return s
-        case let n as NSNumber:
-            // NSNumber 可能是布尔
-            if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
-            let d = n.doubleValue
-            if d.isFinite, d == d.rounded(), abs(d) < 1e15 { return String(Int64(d)) }
-            return n.stringValue
-        default: return nil
-        }
-    }
-
-    private static func doubleValue(_ value: Any?) -> Double? {
-        switch value {
-        case let n as NSNumber: return n.doubleValue
-        case let s as String: return Double(s.trimmingCharacters(in: .whitespaces))
-        default: return nil
-        }
-    }
-}
-
-// MARK: - 分类缓存（内存）
-
-/// 每个书源解析出的分类列表缓存在内存中（键：书源地址 + exploreUrl 原文，书源改了规则自动失效）。
-/// JS 型 exploreUrl 往往要发网络请求，缓存避免每次展开都重跑。
+/// 每个书源解析出的分类缓存：内存一份；JS 生成的分类文本另落盘（ExploreDiskCache，1 天新鲜、7 天内先显示再刷新）。
+/// 键含书源地址 + exploreUrl + jsLib + header + 更新时间：书源一改即失效。
 final class ExploreKindCache: @unchecked Sendable {
     static let shared = ExploreKindCache()
 
-    private var storage: [String: [ExploreKind]] = [:]
+    private struct Item { var kinds: [ExploreKind]; var savedAt: Date }
+    private var storage: [String: Item] = [:]
     private let lock = NSLock()
 
     static func key(for source: BookSource) -> String {
-        source.bookSourceUrl + "\u{0}" + (source.exploreUrl ?? "")
+        ExploreCacheKey.kinds(sourceUrl: source.bookSourceUrl, exploreUrl: source.exploreUrl,
+                              jsLib: source.jsLib, header: source.header, lastUpdateTime: source.lastUpdateTime)
     }
 
-    func get(_ source: BookSource) -> [ExploreKind]? {
+    func get(_ source: BookSource) -> (kinds: [ExploreKind], savedAt: Date)? {
         lock.lock(); defer { lock.unlock() }
-        return storage[Self.key(for: source)]
+        return storage[Self.key(for: source)].map { ($0.kinds, $0.savedAt) }
     }
 
-    func set(_ kinds: [ExploreKind], for source: BookSource) {
+    func set(_ kinds: [ExploreKind], for source: BookSource, savedAt: Date = Date()) {
         lock.lock(); defer { lock.unlock() }
-        storage[Self.key(for: source)] = kinds
+        storage[Self.key(for: source)] = Item(kinds: kinds, savedAt: savedAt)
     }
 
     func remove(_ source: BookSource) {
         lock.lock(); defer { lock.unlock() }
         storage.removeValue(forKey: Self.key(for: source))
     }
+}
+
+/// 缓存命中：分类 + 是否需要后台刷新
+struct ExploreKindsCacheHit {
+    var kinds: [ExploreKind]
+    var isStale: Bool
+}
+
+/// 发现控件动作结果
+struct ExploreActionOutcome {
+    var infoMap: [String: String]
+    var refreshKinds: Bool
+    var toasts: [String]
+    var error: String?
 }
 
 // MARK: - 发现服务
@@ -195,28 +57,165 @@ enum ExploreService {
 
     // MARK: 分类
 
-    /// 取书源的发现分类（优先内存缓存）
+    /// 已有的分类缓存（内存 → 磁盘），不发请求；供界面「先显示缓存再刷新」
+    static func cachedKinds(for source: BookSource, now: Date = Date()) -> ExploreKindsCacheHit? {
+        let raw = (source.exploreUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        if let mem = ExploreKindCache.shared.get(source) {
+            let f = ExploreCacheKey.freshness(savedAt: mem.savedAt, now: now,
+                                              ttl: ExploreDiskCache.kindsTTL, maxAge: ExploreDiskCache.kindsMaxAge)
+            if f != .expired { return ExploreKindsCacheHit(kinds: mem.kinds, isStale: f == .stale) }
+        }
+        // 非脚本：解析是纯文本处理，直接算（不必落盘）
+        guard jsBody(of: raw) != nil else {
+            let kinds = ExploreKindParser.parse(raw)
+            ExploreKindCache.shared.set(kinds, for: source, savedAt: now)
+            return ExploreKindsCacheHit(kinds: kinds, isStale: false)
+        }
+        let key = ExploreKindCache.key(for: source)
+        guard let entry = ExploreDiskCache.shared.read(key) else { return nil }
+        let f = ExploreCacheKey.freshness(savedAt: entry.savedAt, now: now,
+                                          ttl: ExploreDiskCache.kindsTTL, maxAge: ExploreDiskCache.kindsMaxAge)
+        guard f != .expired else { return nil }
+        let kinds = ExploreKindParser.parse(entry.payload)
+        ExploreKindCache.shared.set(kinds, for: source, savedAt: entry.savedAt)
+        return ExploreKindsCacheHit(kinds: kinds, isStale: f == .stale)
+    }
+
+    /// 取书源的发现分类：缓存新鲜（1 天内）直接用；forceRefresh 或过期时重新解析（JS 型落盘）
     static func kinds(for source: BookSource, forceRefresh: Bool = false) async throws -> [ExploreKind] {
-        if !forceRefresh, let cached = ExploreKindCache.shared.get(source) {
-            return cached
+        if !forceRefresh, let hit = cachedKinds(for: source), !hit.isStale {
+            return hit.kinds
         }
         let raw = (source.exploreUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return [] }
 
         let ruleText: String
         if let script = jsBody(of: raw) {
+            let sourceId = source.bookSourceUrl
+            let original = ExploreInfoMapStore.shared.get(sourceId)
             ruleText = try await ExploreService.onBackground { () throws -> String in
                 let engine = RuleEngine()
                 engine.setSource(source)
                 engine.setBaseUrl(source.bookSourceUrl)
-                return try ExploreService.evaluateExploreJS(script, engine: engine)
+                engine.setExploreInfoMap(original)
+                let text = try ExploreService.evaluateExploreJS(script, engine: engine)
+                ExploreService.persistInfoMap(engine, sourceId: sourceId, original: original, byDefault: false)
+                return text
+            }
+            if !ruleText.isEmpty {
+                ExploreDiskCache.shared.write(ExploreKindCache.key(for: source), payload: ruleText)
             }
         } else {
             ruleText = raw
         }
         let kinds = ExploreKindParser.parse(ruleText)
         ExploreKindCache.shared.set(kinds, for: source)
+        // toggle / select 缺值时写入默认值（legado 同）
+        let stored = ExploreInfoMapStore.shared.get(source.bookSourceUrl)
+        let primed = ExploreControlLogic.primedInfoMap(stored, kinds: kinds)
+        if primed != stored { ExploreInfoMapStore.shared.set(primed, for: source.bookSourceUrl) }
         return kinds
+    }
+
+    /// 清掉某书源的分类缓存（java.refreshExplore / 手动刷新）
+    static func invalidateKinds(for source: BookSource) {
+        ExploreKindCache.shared.remove(source)
+        ExploreDiskCache.shared.remove(ExploreKindCache.key(for: source))
+    }
+
+    // MARK: 控件（infoMap）
+
+    /// 求值结束后按 legado InfoMap 语义持久化（saveNow 快照 / save(秒, need) / byDefault）
+    static func persistInfoMap(_ engine: RuleEngine, sourceId: String, original: [String: String], byDefault: Bool) {
+        guard let state = engine.exploreInfoMapState(),
+              let map = state.mapToPersist(original: original, byDefault: byDefault) else { return }
+        ExploreInfoMapStore.shared.set(map, for: sourceId, seconds: state.saveSeconds)
+    }
+
+    /// 脚本正文（`@js:` / `<js>` 前缀可有可无，legado 的 action / viewName 直接写 JS）
+    private static func scriptBody(_ raw: String) -> String {
+        jsBody(of: raw) ?? raw
+    }
+
+    /// 执行控件动作（button 点击、text 输入防抖、toggle / select 改值后）：
+    /// result = infoMap[title]，绑定 infoMap / java / source；java.refreshExplore() → 重新解析分类；java.toast 收集提示。
+    static func runAction(kind: ExploreKind, source: BookSource, infoMap: [String: String]) async -> ExploreActionOutcome {
+        guard let action = kind.action, !action.isEmpty else {
+            return ExploreActionOutcome(infoMap: infoMap, refreshKinds: false, toasts: [], error: nil)
+        }
+        let sourceId = source.bookSourceUrl
+        let script = scriptBody(action)
+        let current = infoMap[kind.title] ?? ""
+        do {
+            return try await onBackground { () throws -> ExploreActionOutcome in
+                let engine = RuleEngine()
+                engine.setSource(source)
+                engine.setBaseUrl(source.bookSourceUrl)
+                var toasts: [String] = []
+                let lock = NSLock()
+                engine.setToastHandler { msg in lock.lock(); toasts.append(msg); lock.unlock() }
+                engine.setExploreInfoMap(infoMap)
+                var thrown: String?
+                do {
+                    _ = try engine.evalUrlJS(RuleEngine.rewriteJavaIdioms(script), result: current, key: nil, page: 1)
+                } catch {
+                    thrown = error.localizedDescription
+                }
+                let state = engine.exploreInfoMapState()
+                let finalMap = state?.map ?? infoMap
+                if let state, let map = state.mapToPersist(original: infoMap, byDefault: true) {
+                    ExploreInfoMapStore.shared.set(map, for: sourceId, seconds: state.saveSeconds)
+                }
+                let refresh = engine.takeExploreRefreshRequest()
+                engine.setToastHandler(nil)
+                lock.lock(); let collected = toasts; lock.unlock()
+                return ExploreActionOutcome(infoMap: finalMap, refreshKinds: refresh && thrown == nil,
+                                            toasts: collected, error: thrown)
+            }
+        } catch {
+            return ExploreActionOutcome(infoMap: infoMap, refreshKinds: false, toasts: [], error: error.localizedDescription)
+        }
+    }
+
+    /// 控件显示名：`'别名'` 字面量直接用；否则 JS 求值（绑定 infoMap，result = infoMap[title]）。失败返回 nil
+    static func viewName(kind: ExploreKind, source: BookSource, infoMap: [String: String]) async -> String? {
+        guard let raw = kind.viewName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let literal = ExploreControlLogic.literalViewName(raw) { return literal }
+        let script = scriptBody(raw)
+        let current = infoMap[kind.title] ?? ""
+        return try? await onBackground { () throws -> String in
+            let engine = RuleEngine()
+            engine.setSource(source)
+            engine.setBaseUrl(source.bookSourceUrl)
+            engine.setExploreInfoMap(infoMap)
+            return try engine.evalUrlJS(RuleEngine.rewriteJavaIdioms(script), result: current, key: nil, page: 1)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    // MARK: 书籍列表首页缓存
+
+    static func booksCacheKey(source: BookSource, kindUrl: String) -> String {
+        ExploreCacheKey.books(sourceUrl: source.bookSourceUrl, kindUrl: kindUrl,
+                              infoMap: ExploreInfoMapStore.shared.get(source.bookSourceUrl),
+                              lastUpdateTime: source.lastUpdateTime)
+    }
+
+    /// 1 天内的首页结果（先显示，随后总会刷新）
+    static func cachedFirstPage(source: BookSource, kindUrl: String, now: Date = Date()) -> [ExploredBook]? {
+        guard let entry = ExploreDiskCache.shared.read(booksCacheKey(source: source, kindUrl: kindUrl)),
+              now.timeIntervalSince(entry.savedAt) <= ExploreDiskCache.booksMaxAge,
+              let data = entry.payload.data(using: .utf8),
+              let books = try? JSONDecoder().decode([ExploredBook].self, from: data),
+              !books.isEmpty else { return nil }
+        return books
+    }
+
+    static func saveFirstPage(_ books: [ExploredBook], source: BookSource, kindUrl: String) {
+        guard !books.isEmpty, let data = try? JSONEncoder().encode(books),
+              let text = String(data: data, encoding: .utf8) else { return }
+        ExploreDiskCache.shared.write(booksCacheKey(source: source, kindUrl: kindUrl), payload: text)
     }
 
     /// exploreUrl 为脚本时取出脚本正文（legado：`@js:` 取其后全部；`<js>` 取到最后一个 `<`）
@@ -302,12 +301,18 @@ enum ExploreService {
         engine.setSource(source)
         engine.setBaseUrl(source.bookSourceUrl)
         engine.setChapter(title: nil, nextUrl: nil)
+        // 发现控件值：分类地址 / header / 列表规则里的 {{infoMap['键']}}、infoMap.get(…) 都能读到
+        let sourceId = source.bookSourceUrl
+        let infoMap = ExploreInfoMapStore.shared.get(sourceId)
+        engine.setExploreInfoMap(infoMap)
 
         let request: AnalyzedUrl = try await ExploreService.onBackground { () throws -> AnalyzedUrl in
             let headers = AnalyzeUrl.sourceHeaders(for: source, engine: engine)
-            return try AnalyzeUrl.analyze(kindUrl, key: nil, page: page,
-                                          baseUrl: source.bookSourceUrl,
-                                          headers: headers, engine: engine)
+            let analyzed = try AnalyzeUrl.analyze(kindUrl, key: nil, page: page,
+                                                  baseUrl: source.bookSourceUrl,
+                                                  headers: headers, engine: engine)
+            ExploreService.persistInfoMap(engine, sourceId: sourceId, original: infoMap, byDefault: false)
+            return analyzed
         }
         var finalRequest = request
         if !finalRequest.headers.keys.contains(where: { $0.caseInsensitiveCompare("Referer") == .orderedSame }),

@@ -1163,10 +1163,13 @@ struct SourceMakerPipeline {
         let pageURL = cp.url.isEmpty ? first.url : cp.url
         var m = SMMedia.analyzeMedia(html: cp.html, pageURL: pageURL, kind: kind)
         var extraNotes: [String] = []
+        /// 播放页 + iframe 播放器页的 HTML（判断是否「点击才播放」）
+        var playerHTML = cp.html
         if m.method == .iframe, let iframe = m.iframeURL {
             progress("播放器在 iframe 里，打开 iframe 页…")
             let ip = await fetcher.fetch(SMPageRequest(rule: iframe, key: nil, baseUrl: root))
             if ip.error == nil {
+                playerHTML += "\n" + ip.html
                 let inner = SMMedia.analyzeMedia(html: ip.html, pageURL: ip.url.isEmpty ? iframe : ip.url, kind: kind)
                 if let u = inner.mediaURL, inner.method != .iframe {
                     m.mediaURL = u
@@ -1182,6 +1185,7 @@ struct SourceMakerPipeline {
             progress("静态页面没有\(noun)地址，改用浏览器内核渲染…")
             let web = await fetcher.fetch(SMPageRequest(rule: first.url, key: nil, baseUrl: root, forceWebView: true))
             if web.error == nil {
+                playerHTML += "\n" + web.html
                 let r = SMMedia.analyzeMedia(html: web.html, pageURL: web.url.isEmpty ? pageURL : web.url, kind: kind)
                 if let u = r.mediaURL, r.method != .iframe {
                     m.mediaURL = u
@@ -1208,6 +1212,11 @@ struct SourceMakerPipeline {
                 out.ruleContent["content"] = SMMedia.sniffRule
             }
             out.notes.append("Android legado 播放这类源需手动给正文结果加 webView 选项；本 App 播放器会自动嗅探。")
+            // 播放器要点一下才拉流（大播放按钮 / 无 src 的 video）：写 webJs 自动点播放，嗅探时执行
+            if SMMedia.needsTapToPlay(playerHTML) {
+                out.ruleContent["webJs"] = SMMedia.tapToPlayWebJs
+                out.notes.append("播放器需点击才开始加载：已写 webJs 自动点击播放按钮并静音 play()，嗅探时执行。")
+            }
         }
         let msg = isStatic ? "静态解析：\(m.label)" : "需嗅探：\(m.label)"
         out.stages.append(SMStageReport(kind: .content, ok: true, score: isStatic ? 0.9 : (m.mediaURL != nil ? 0.6 : 0.35),
