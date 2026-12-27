@@ -24,10 +24,10 @@
         {
           "version": "1.0.0",
           "buildVersion": "35",
-          "date": "2026-12-27T08:15:18Z",
+          "date": "2026-12-27T08:48:22Z",
           "localizedDescription": "自 build-34 以来：\n- fix(ui): 书架大标题被 chips 行背景盖住发白（build 35）\n- ci(dist): also publish source-cn.json with gh-proxy.com mirror downloads",
           "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-35/Legado.ipa",
-          "size": 22883116,
+          "size": 22883322,
           "minOSVersion": "17.0"
         },
         {
@@ -47,10 +47,10 @@
         }
       },
       "version": "1.0.0",
-      "versionDate": "2026-12-27T08:15:18Z",
+      "versionDate": "2026-12-27T08:48:22Z",
       "versionDescription": "自 build-34 以来：\n- fix(ui): 书架大标题被 chips 行背景盖住发白（build 35）\n- ci(dist): also publish source-cn.json with gh-proxy.com mirror downloads",
       "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-35/Legado.ipa",
-      "size": 22883116
+      "size": 22883322
     }
   ],
   "news": []
