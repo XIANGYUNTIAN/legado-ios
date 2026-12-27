@@ -294,9 +294,14 @@ final class AudioSession: ObservableObject {
                let u = AudioUrlResolver.absolutize(found, base: payload.pageURL) {
                 return .success(u)
             }
+            // 正文规则返回的是另一张网页（如「制作书源」生成的 iframe 播放器地址 / `@js:baseUrl`）时嗅探那一页
+            let rawPage = AudioUrlResolver.parseURLOption(payload.raw).url
+            let looksURL = rawPage.hasPrefix("http") || rawPage.hasPrefix("//") || rawPage.hasPrefix("/")
+            let rawTarget: URL? = (looksURL && !rawPage.contains("<") && !rawPage.contains("\n"))
+                ? AudioUrlResolver.absolutize(rawPage, base: payload.pageURL) : nil
             let target = webView
                 ? (AudioUrlResolver.absolutize(clean, base: base) ?? payload.pageURL)
-                : payload.pageURL
+                : (rawTarget ?? payload.pageURL)
             if let u = await sniff(pageURL: target, headers: payload.headers) {
                 return .success(u)
             }

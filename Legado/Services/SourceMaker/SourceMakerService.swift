@@ -168,7 +168,25 @@ enum SourceMakerValidator {
             skip(after: .toc)
             return result
         }
-        add(.toc, true, "\(toc.count) 章", toc.prefix(5).map { $0.title })
+        let mediaKind: SMContentKind? = source.bookSourceType == .audio ? .audio : (source.bookSourceType == .video ? .video : nil)
+        add(.toc, true, "\(toc.count) \(mediaKind == nil ? "章" : "集")", toc.prefix(5).map { $0.title })
+
+        // ④ 媒体（有声 / 视频）：首集地址 → 静态解析 → WebView 嗅探 → HEAD 实测
+        if let mediaKind {
+            progress("复核：首集媒体地址…")
+            let next = toc.dropFirst().first?.url
+            let m = await SourceMakerMediaProbe.resolve(loader: loader, source: source, kind: mediaKind,
+                                                        title: first.title, url: first.url ?? "", nextUrl: next, progress: progress)
+            switch m {
+            case .failure(let msg):
+                add(.content, false, msg)
+            case .success(let found):
+                progress("复核：请求媒体地址…")
+                let check = await SourceMakerMediaProbe.check(url: found.url, headers: found.headers, kind: mediaKind)
+                add(.content, check.ok, "\(found.how) · \(check.summary)", [found.url.absoluteString, check.detail].filter { !$0.isEmpty })
+            }
+            return result
+        }
 
         // ④ 正文
         progress("复核：正文…")
@@ -187,6 +205,136 @@ enum SourceMakerValidator {
             add(.content, false, "章节被识别为视频页")
         }
         return result
+    }
+}
+
+// MARK: - 媒体复核（有声 / 视频）
+
+enum SourceMakerMediaProbe {
+
+    struct Found {
+        var url: URL
+        var how: String
+        var headers: [String: String]
+    }
+
+    enum Outcome {
+        case success(Found)
+        case failure(String)
+    }
+
+    /// 与播放器同一条链路：选集直链 → 正文规则（loadMediaPayload）→ 页面静态解析 → WebView 嗅探（音频 includeAudio）
+    static func resolve(loader: ChapterLoader, source: BookSource, kind: SMContentKind, title: String, url: String,
+                        nextUrl: String?, progress: @escaping @Sendable (String) -> Void) async -> Outcome {
+        let (clean, webView) = AudioUrlResolver.parseURLOption(url)
+        let base = source.bookSourceURL
+        if !webView, let u = AudioUrlResolver.absolutize(clean, base: base), SMMedia.isMediaURL(u.absoluteString, kind: kind) {
+            return .success(Found(url: u, how: "选集即直链", headers: [:]))
+        }
+        let payload: ChapterLoader.MediaPayload
+        do {
+            payload = try await loader.loadMediaPayload(title: title, url: clean.isEmpty ? url : clean, nextChapterUrl: nextUrl)
+        } catch {
+            return .failure("播放页打开失败：\(error.localizedDescription)")
+        }
+        var headers = payload.headers
+        if headers.keys.first(where: { $0.lowercased() == "referer" }) == nil {
+            headers["Referer"] = payload.pageURL.absoluteString
+        }
+        let raw = AudioUrlResolver.parseURLOption(payload.raw).url
+        if let u = AudioUrlResolver.absolutize(raw, base: payload.pageURL), SMMedia.isMediaURL(u.absoluteString, kind: kind) {
+            return .success(Found(url: u, how: "正文规则直出", headers: headers))
+        }
+        if let s = SMMedia.firstMediaURL(in: payload.html, pageURL: payload.pageURL.absoluteString, kind: kind),
+           let u = AudioUrlResolver.absolutize(s, base: payload.pageURL) {
+            return .success(Found(url: u, how: "页面静态解析", headers: headers))
+        }
+        if let block = SMMedia.drmHint(payload.html) { return .failure(block) }
+        // 规则返回的是另一个页面（iframe 播放器）就嗅探那一页，否则嗅探播放页本身
+        let target: URL = {
+            let looksURL = raw.hasPrefix("http") || raw.hasPrefix("//") || raw.hasPrefix("/")
+            if looksURL, !raw.contains("<"), !raw.contains("\n"),
+               let u = AudioUrlResolver.absolutize(raw, base: payload.pageURL) { return u }
+            return payload.pageURL
+        }()
+        progress("复核：WebView 嗅探 \(target.host ?? "")…")
+        let sniffed = await sniff(pageURL: target, headers: payload.headers, source: source, includeAudio: kind == .audio)
+        if let u = sniffed {
+            return .success(Found(url: u, how: "WebView 嗅探", headers: headers))
+        }
+        var msg = "静态与 WebView 嗅探都没拿到\(kind == .audio ? "音频" : "视频")地址"
+        if let pw = SMMedia.paywallHint(payload.html) { msg += "。" + pw }
+        else if let enc = SMMedia.encryptedPlayerHint(payload.html) { msg += "。" + enc }
+        else { msg += "（可能需要登录、点击播放才加载，或该集已失效）" }
+        return .failure(msg)
+    }
+
+    @MainActor
+    private static func sniff(pageURL: URL, headers: [String: String], source: BookSource, includeAudio: Bool) async -> URL? {
+        await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            let sniffer = WebViewSniffer()
+            sniffer.sniff(pageURL: pageURL, headers: headers,
+                          sourceRegexPattern: source.ruleContent?.sourceRegex,
+                          webJs: source.ruleContent?.webJs,
+                          includeAudio: includeAudio,
+                          timeout: 20) { urls in
+                // 闭包持有 sniffer，直到嗅探结束
+                _ = sniffer
+                cont.resume(returning: urls.first)
+            }
+        }
+    }
+
+    struct Check {
+        var ok: Bool
+        var summary: String
+        var detail: String
+    }
+
+    /// HEAD 实测（不支持 HEAD 时退为 Range GET 前 1KB）：状态码 + Content-Type，m3u8 校验 #EXTM3U
+    static func check(url: URL, headers: [String: String], kind: SMContentKind) async -> Check {
+        func request(_ method: String) -> URLRequest {
+            var r = URLRequest(url: url, timeoutInterval: 15)
+            r.httpMethod = method
+            r.setValue(NetworkService.iPhoneUA, forHTTPHeaderField: "User-Agent")
+            for (k, v) in headers where k.lowercased() != "user-agent" && k.lowercased() != CookieStore.jarOffHeader.lowercased() {
+                r.setValue(v, forHTTPHeaderField: k)
+            }
+            if method == "GET" { r.setValue("bytes=0-1023", forHTTPHeaderField: "Range") }
+            return r
+        }
+        var status = 0
+        var type = ""
+        var body = Data()
+        var errorText = ""
+        for method in ["HEAD", "GET"] {
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: request(method))
+                let http = resp as? HTTPURLResponse
+                status = http?.statusCode ?? 0
+                type = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                body = data.prefix(1024)
+                if (200..<400).contains(status), method == "GET" || !url.path.lowercased().contains(".m3u8") { break }
+            } catch {
+                errorText = error.localizedDescription
+            }
+        }
+        if status == 0 {
+            return Check(ok: false, summary: "请求失败", detail: errorText)
+        }
+        let head = String(decoding: body.prefix(16), as: UTF8.self)
+        let isM3U8 = head.hasPrefix("#EXTM3U") || type.contains("mpegurl")
+        let mediaType = type.hasPrefix("audio/") || type.hasPrefix("video/") || isM3U8
+            || type.contains("octet-stream") || type.contains("mp2t") || type.contains("binary")
+        let looksHTML = type.contains("text/html") || head.lowercased().hasPrefix("<!doc") || head.lowercased().hasPrefix("<html")
+        let ok = (200..<400).contains(status) && !looksHTML && (mediaType || SMMedia.isMediaURL(url.absoluteString, kind: kind))
+        var summary = "HTTP \(status)"
+        if !type.isEmpty { summary += " · \(type.components(separatedBy: ";").first ?? type)" }
+        if url.path.lowercased().contains(".m3u8") { summary += head.hasPrefix("#EXTM3U") ? " · #EXTM3U ✓" : (body.isEmpty ? "" : " · 非 m3u8 内容") }
+        var detail = ""
+        if looksHTML { detail = "返回的是网页而不是媒体（多半是防盗链 / 需登录 / 地址已过期）" }
+        else if status == 403 || status == 401 { detail = "被拒绝访问：可能需要 Referer / Cookie，或地址带时效签名已过期" }
+        return Check(ok: ok, summary: summary, detail: detail)
     }
 }
 
@@ -312,7 +460,7 @@ enum SourceMakerAI {
                 log.append("AI 辅助（目录）失败：\(error.localizedDescription)")
             }
         }
-        if g.stage(.content)?.ok != true, let page = g.pages["content"] {
+        if g.kind == .text, g.stage(.content)?.ok != true, let page = g.pages["content"] {
             progress("AI：分析正文页…")
             do {
                 let rules = try await suggest(stage: .content, page: page, keyword: keyword, config: config)

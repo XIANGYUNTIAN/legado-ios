@@ -1,7 +1,7 @@
 import Foundation
 
 // 本地真站抽查（不进 CI）：curl 抓取 + iconv 解 GBK，跑完整管线并打印生成结果。
-// usage: swiftc SMHTML.swift SourceMakerCore.swift live.swift -o live && ./live https://site/ [书名]
+// usage: swiftc SMHTML.swift SourceMakerCore.swift SourceMakerMedia.swift live.swift -o live && ./live https://site/ [书名] [text|audio|video]
 
 func sh(_ args: [String], stdin: Data? = nil) -> Data {
     let p = Process()
@@ -71,13 +71,15 @@ struct CurlFetcher: SMFetcher {
 }
 
 let site = CommandLine.arguments[1]
-let kw = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "斗罗大陆"
-let p = SourceMakerPipeline(fetcher: CurlFetcher(), progress: { print("  … \($0)") })
+let kind = CommandLine.arguments.count > 3 ? (SMContentKind(rawValue: CommandLine.arguments[3]) ?? .text) : .text
+let kw = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : kind.defaultSampleName
+var p = SourceMakerPipeline(fetcher: CurlFetcher(), progress: { print("  … \($0)") })
+p.kind = kind
 let g = await p.run(siteURL: site, keyword: kw)
-print("[\(site)] \(g.siteName) 置信度 \(String(format: "%.2f", g.confidence))")
+print("[\(site)] \(kind.title) \(g.siteName) 置信度 \(String(format: "%.2f", g.confidence))")
 print("  searchUrl: \(g.searchUrl)")
 for (k, v) in [("ruleSearch", g.ruleSearch), ("ruleBookInfo", g.ruleBookInfo), ("ruleToc", g.ruleToc), ("ruleContent", g.ruleContent)] {
     print("  \(k): " + v.keys.sorted().map { "\($0)=\(v[$0]!)" }.joined(separator: " | "))
 }
-for s in g.stages { print("  [\(s.ok ? "OK" : "FAIL")] \(s.kind.title) \(String(format: "%.2f", s.score)) \(s.message) :: \(s.samples.prefix(3).joined(separator: " / ").prefix(160))") }
+for s in g.stages { print("  [\(s.ok ? "OK" : "FAIL")] \(s.kind.title(for: kind)) \(String(format: "%.2f", s.score)) \(s.message) :: \(s.samples.prefix(3).joined(separator: " / ").prefix(160))") }
 for n in g.notes { print("  note: \(n)") }

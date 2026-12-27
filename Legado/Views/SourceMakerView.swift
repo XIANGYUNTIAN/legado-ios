@@ -9,7 +9,15 @@ import UIKit
 @MainActor
 final class SourceMakerModel: ObservableObject {
     @Published var siteURL = ""
-    @Published var keyword = SourceMakerCore.defaultSampleName
+    @Published var keyword = SMContentKind.text.defaultSampleName
+    /// 小说 / 有声 / 视频：决定 bookSourceType 与最后一阶段（正文 / 媒体）
+    @Published var kind: SMContentKind = .text {
+        didSet {
+            // 样例名还是上一类型的默认值（或空）时跟着换
+            let k = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            if k.isEmpty || k == oldValue.defaultSampleName { keyword = kind.defaultSampleName }
+        }
+    }
     @Published var useAI = false
     @Published var running = false
     @Published var log: [String] = []
@@ -32,7 +40,8 @@ final class SourceMakerModel: ObservableObject {
         draft = nil
         verify = nil
         message = nil
-        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? SourceMakerCore.defaultSampleName : keyword
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? kind.defaultSampleName : keyword
+        let kind = self.kind
         let aiConfig = SourceMakerAIConfig.load()
         let wantAI = useAI && aiConfig.isConfigured
         let model = self
@@ -40,7 +49,7 @@ final class SourceMakerModel: ObservableObject {
             let progress: SMProgress = { line in
                 Task { @MainActor in model.log.append(line) }
             }
-            var pipeline = SourceMakerPipeline(fetcher: SourceMakerAppFetcher(), progress: progress)
+            var pipeline = SourceMakerPipeline(fetcher: SourceMakerAppFetcher(), kind: kind, progress: progress)
             var g = await pipeline.run(siteURL: url, keyword: kw)
             if wantAI && !g.failedStages.isEmpty {
                 if let override = await SourceMakerAI.assist(&g, keyword: kw, config: aiConfig, progress: progress) {
@@ -73,7 +82,7 @@ final class SourceMakerModel: ObservableObject {
         task?.cancel()
         running = true
         verify = nil
-        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? SourceMakerCore.defaultSampleName : keyword
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? kind.defaultSampleName : keyword
         let model = self
         task = Task {
             let v = await SourceMakerValidator.run(source: source, keyword: kw) { line in
@@ -143,14 +152,21 @@ struct SourceMakerView: View {
 
     private var inputSection: some View {
         Section {
-            TextField("小说网站网址，如 https://www.example.com", text: $model.siteURL)
+            Picker("类型", selection: $model.kind) {
+                ForEach(SMContentKind.allCases, id: \.self) { k in
+                    Text(k.title).tag(k)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(model.running)
+            TextField(urlPlaceholder, text: $model.siteURL)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .focused($focused)
             HStack {
-                Text("样例书名").foregroundStyle(.secondary)
-                TextField(SourceMakerCore.defaultSampleName, text: $model.keyword)
+                Text(model.kind == .text ? "样例书名" : "样例作品").foregroundStyle(.secondary)
+                TextField(model.kind.defaultSampleName, text: $model.keyword)
                     .multilineTextAlignment(.trailing)
                     .focused($focused)
             }
@@ -175,7 +191,24 @@ struct SourceMakerView: View {
             .disabled(model.running || model.siteURL.trimmingCharacters(in: .whitespaces).isEmpty)
             if let m = model.message { Text(m).foregroundStyle(.red).font(.footnote) }
         } footer: {
-            Text("用样例书名在站内搜索，自动推断搜索、详情、目录、正文规则，并用阅读链路实测一遍。样例书名需是该站能搜到的书。不配置 AI 也能用。")
+            Text(footerText)
+        }
+    }
+
+    private var urlPlaceholder: String {
+        switch model.kind {
+        case .text: return "小说网站网址，如 https://www.example.com"
+        case .audio: return "有声书网站网址，如 https://www.example.com"
+        case .video: return "影视网站网址，如 https://www.example.com"
+        }
+    }
+
+    private var footerText: String {
+        switch model.kind {
+        case .text:
+            return "用样例书名在站内搜索，自动推断搜索、详情、目录、正文规则，并用阅读链路实测一遍。样例书名需是该站能搜到的书。不配置 AI 也能用。"
+        case .audio, .video:
+            return "用样例作品在站内搜索，推断搜索、详情、选集规则，再在首集播放页找\(model.kind == .audio ? "音频" : "视频")直链（<\(model.kind == .audio ? "audio" : "video")> 标签、苹果CMS 播放配置、页面脚本、iframe）；静态找不到时改为播放时嗅探。最后实测首集地址能否访问。"
         }
     }
 
@@ -193,6 +226,7 @@ struct SourceMakerView: View {
     private func resultSections(_ g: SMGeneratedSource) -> some View {
         Section {
             LabeledContent("书源名称", value: model.draft?.bookSourceName ?? g.siteName)
+            LabeledContent("类型", value: "\(g.kind.title)（bookSourceType \(g.kind.legadoType)）")
             LabeledContent("站点", value: g.siteURL)
             LabeledContent("启发式置信度", value: "\(Int(g.confidence * 100))%")
             if let v = model.verify {
@@ -214,7 +248,7 @@ struct SourceMakerView: View {
         }
 
         ForEach(SMStageKind.allCases, id: \.self) { kind in
-            stageSection(kind, generated: g.stage(kind), verified: model.verify?.stages.first { $0.kind == kind })
+            stageSection(kind, contentKind: g.kind, generated: g.stage(kind), verified: model.verify?.stages.first { $0.kind == kind })
         }
 
         if model.draft != nil {
@@ -243,7 +277,7 @@ struct SourceMakerView: View {
         }
     }
 
-    private func stageSection(_ kind: SMStageKind, generated: SMStageReport?, verified: SMStageReport?) -> some View {
+    private func stageSection(_ kind: SMStageKind, contentKind: SMContentKind, generated: SMStageReport?, verified: SMStageReport?) -> some View {
         Section {
             if let generated {
                 statusRow("生成", generated.ok, generated.message)
@@ -253,10 +287,12 @@ struct SourceMakerView: View {
             }
             let samples = (verified?.ok == true ? verified?.samples : nil) ?? generated?.samples ?? []
             ForEach(Array(samples.prefix(5).enumerated()), id: \.offset) { _, s in
-                Text(s).font(.footnote).foregroundStyle(.secondary).lineLimit(kind == .content ? 8 : 2)
+                Text(s).font(kind == .content && contentKind != .text ? .system(.footnote, design: .monospaced) : .footnote)
+                    .foregroundStyle(.secondary).lineLimit(kind == .content ? 8 : 2)
+                    .textSelection(.enabled)
             }
         } header: {
-            Text(kind.title)
+            Text(kind.title(for: contentKind))
         }
     }
 
@@ -299,7 +335,8 @@ struct SourceMakerRuleEditor: View {
                                              ("kind", \.kind), ("lastChapter", \.lastChapter), ("tocUrl", \.tocUrl)]),
         ("目录 ruleToc", \.ruleToc, [("chapterList", \.chapterList), ("chapterName", \.chapterName), ("chapterUrl", \.chapterUrl),
                                     ("nextTocUrl", \.nextTocUrl)]),
-        ("正文 ruleContent", \.ruleContent, [("content", \.content), ("nextContentUrl", \.nextContentUrl), ("replaceRegex", \.replaceRegex)]),
+        ("正文 / 媒体 ruleContent", \.ruleContent, [("content", \.content), ("nextContentUrl", \.nextContentUrl), ("replaceRegex", \.replaceRegex),
+                                             ("sourceRegex", \.sourceRegex)]),
     ]
 
     var body: some View {
