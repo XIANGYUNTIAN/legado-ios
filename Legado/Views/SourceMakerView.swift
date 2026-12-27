@@ -40,8 +40,8 @@ final class SourceMakerModel: ObservableObject {
         draft = nil
         verify = nil
         message = nil
-        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? kind.defaultSampleName : keyword
         let kind = self.kind
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? kind.defaultSampleName : keyword
         let aiConfig = SourceMakerAIConfig.load()
         let wantAI = useAI && aiConfig.isConfigured
         let model = self
@@ -287,7 +287,7 @@ struct SourceMakerView: View {
             }
             let samples = (verified?.ok == true ? verified?.samples : nil) ?? generated?.samples ?? []
             ForEach(Array(samples.prefix(5).enumerated()), id: \.offset) { _, s in
-                Text(s).font(kind == .content && contentKind != .text ? .system(.footnote, design: .monospaced) : .footnote)
+                Text(s).font(kind == .content && contentKind != .text ? Font.system(.footnote, design: .monospaced) : Font.footnote)
                     .foregroundStyle(.secondary).lineLimit(kind == .content ? 8 : 2)
                     .textSelection(.enabled)
             }
