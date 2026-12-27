@@ -146,10 +146,17 @@ enum SMMedia {
 
     static func macCMSPlayer(in html: String) -> MacCMSPlayer? {
         guard let obj = firstMatch(#"(?:player_aaaa|player_data)\s*=\s*(\{[\s\S]*?\})\s*(?:;|</script>|\n)"#, in: html) else { return nil }
+        // 苹果CMS 输出的是严格 JSON：先整体解析（顶层键，避开 vod_data 里的同名键），失败再按正则取
+        let parsed = (try? JSONSerialization.jsonObject(with: Data(obj.utf8))) as? [String: Any]
         func field(_ name: String) -> String? {
-            if let s = firstMatch("[\"']?\(name)[\"']?\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"", in: obj) { return decodeJSONString(s) }
-            if let s = firstMatch("[\"']?\(name)[\"']?\\s*:\\s*'([^']*)'", in: obj) { return s }
-            return firstMatch("[\"']?\(name)[\"']?\\s*:\\s*(-?[0-9]+)", in: obj)
+            if let parsed {
+                if let v = parsed[name] as? String { return v }
+                if let v = parsed[name] as? NSNumber { return v.stringValue }
+                return nil
+            }
+            if let s = firstMatch("[{,]\\s*[\"']?\(name)[\"']?\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"", in: obj) { return decodeJSONString(s) }
+            if let s = firstMatch("[{,]\\s*[\"']?\(name)[\"']?\\s*:\\s*'([^']*)'", in: obj) { return s }
+            return firstMatch("[{,]\\s*[\"']?\(name)[\"']?\\s*:\\s*(-?[0-9]+)", in: obj)
         }
         guard let url = field("url"), !url.isEmpty else { return nil }
         let encrypt = Int(field("encrypt") ?? "0") ?? 0
