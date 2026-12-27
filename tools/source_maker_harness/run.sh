@@ -5,5 +5,5 @@ set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$H/../.." && pwd)
 OUT=${TMPDIR:-/tmp}/source_maker_harness
-swiftc -swift-version 5 "$ROOT/Legado/Services/SourceMaker/SMHTML.swift" "$ROOT/Legado/Services/SourceMaker/SourceMakerCore.swift" "$H/main.swift" -o "$OUT"
+swiftc -swift-version 5 "$ROOT/Legado/Services/SourceMaker/SMHTML.swift" "$ROOT/Legado/Services/SourceMaker/SourceMakerCore.swift" "$ROOT/Legado/Services/SourceMaker/SourceMakerMedia.swift" "$H/main.swift" -o "$OUT"
 "$OUT" "$H/fixtures"

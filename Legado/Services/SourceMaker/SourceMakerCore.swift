@@ -8,8 +8,8 @@ import Foundation
 // Android legado 与本 App 都能直接导入。
 //
 // 设计上按「内容类型」可扩展（见 SMContentKind）：搜索 / 列表 / 详情 / 目录阶段共用，
-// 只有最后的「内容」阶段按类型分派。目前只实现 text；audio / video 的后续工作见
-// SMContentKind 注释。
+// 只有最后的「内容」阶段按类型分派：text 推断正文规则；audio / video 先按选集规则找播放列表，
+// 再做媒体直链探测（SourceMakerMedia.swift）。
 
 // MARK: 类型
 
@@ -17,11 +17,27 @@ import Foundation
 enum SMContentKind: String, CaseIterable, Sendable {
     /// 正文：最密文本块 + 去广告 + 正文翻页
     case text
-    /// 后续：音频书源（bookSourceType 1）。内容阶段改为媒体直链探测：
-    /// `<audio src>` / `<source>` / 页面脚本中的 .mp3/.m4a/.aac，或经 WKWebView 网络嗅探。
+    /// 有声书源（bookSourceType 1）：选集 + 媒体直链探测（.mp3/.m4a/.aac/.m3u8），静态不得则播放时嗅探
     case audio
-    /// 后续：视频书源。内容阶段同上，探测 .m3u8/.mp4（可复用 #15 的 WebViewSniffer）。
+    /// 视频书源（legado-E bookSourceType 4）：选集（多线路取第一组）+ 媒体直链探测（.m3u8/.mp4，苹果CMS 解码）
     case video
+
+    var title: String {
+        switch self {
+        case .text: return "小说"
+        case .audio: return "有声"
+        case .video: return "视频"
+        }
+    }
+
+    /// 各类型默认样例名（站内能搜到的热门作品）
+    var defaultSampleName: String {
+        switch self {
+        case .text: return "斗罗大陆"
+        case .audio: return "鬼吹灯"
+        case .video: return "庆余年"
+        }
+    }
 
     var legadoType: Int {
         switch self {
@@ -41,6 +57,16 @@ enum SMStageKind: String, CaseIterable, Sendable {
         case .bookInfo: return "详情"
         case .toc: return "目录"
         case .content: return "正文"
+        }
+    }
+
+    /// 音频 / 视频书源的「内容」阶段显示为「媒体」，目录显示为「选集」
+    func title(for kind: SMContentKind) -> String {
+        guard kind != .text else { return title }
+        switch self {
+        case .toc: return "选集"
+        case .content: return "媒体"
+        default: return title
         }
     }
 }
@@ -267,7 +293,7 @@ enum SourceMakerCore {
         return sel + "@" + indexed(tag: first.tag, items: items, scope: container)
     }
 
-    private static func indexed(tag: String, items: [SMNode], scope: SMNode) -> String {
+    static func indexed(tag: String, items: [SMNode], scope: SMNode) -> String {
         let all = scope.scope().filter { $0.tag == tag }
         let pos = items.compactMap { it in all.firstIndex { $0 === it } }
         if pos.count == all.count { return "tag.\(tag)" }
@@ -889,7 +915,7 @@ struct SourceMakerPipeline {
         var url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !url.lowercased().hasPrefix("http") { url = "https://" + url }
         let keyword = rawKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? SourceMakerCore.defaultSampleName : rawKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            ? kind.defaultSampleName : rawKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
         let root = SourceMakerCore.siteRoot(url)
         out.siteURL = root
 
@@ -1033,15 +1059,19 @@ struct SourceMakerPipeline {
                                         message: "\(cand.label)，\(search.items.count) 条结果",
                                         samples: Array(searchSamples), pageURL: searchPage.url), at: 0)
 
-        // ④ 目录
-        progress("分析目录…")
-        var toc = tocPageHTML.isEmpty ? nil : SourceMakerCore.analyzeToc(html: tocPageHTML, pageURL: tocPageURL)
+        // ④ 目录（音频 / 视频先按「选集」规则找播放列表，找不到再按章节目录）
+        progress(kind == .text ? "分析目录…" : "分析选集…")
+        func analyzeList(_ html: String, _ pageURL: String) -> SMTocAnalysis? {
+            if kind != .text, let e = SMMedia.analyzeEpisodes(html: html, pageURL: pageURL) { return e.toc }
+            return SourceMakerCore.analyzeToc(html: html, pageURL: pageURL)
+        }
+        var toc = tocPageHTML.isEmpty ? nil : analyzeList(tocPageHTML, tocPageURL)
         // 详情页上的章节常只是「最新章节」：有目录入口就再看一眼，取章节更多的一页
         if !tocPageHTML.isEmpty,
            let link = SourceMakerCore.tocLink(html: tocPageHTML, pageURL: tocPageURL) {
             progress("打开目录页…")
             let tp = link.url == tocPageURL ? SMPage(error: "same") : await fetcher.fetch(SMPageRequest(rule: link.url, key: nil, baseUrl: root))
-            if tp.error == nil, let t2 = SourceMakerCore.analyzeToc(html: tp.html, pageURL: tp.url.isEmpty ? link.url : tp.url),
+            if tp.error == nil, let t2 = analyzeList(tp.html, tp.url.isEmpty ? link.url : tp.url),
                t2.chapters.count > (toc?.chapters.count ?? 0) {
                 toc = t2
                 out.ruleBookInfo["tocUrl"] = link.rule
@@ -1050,17 +1080,18 @@ struct SourceMakerPipeline {
             }
         }
         guard let tocA = toc else {
-            fail(.toc, "没找到章节列表（可能目录由 JS 加载或需要登录）", url: tocPageURL)
+            fail(.toc, kind == .text ? "没找到章节列表（可能目录由 JS 加载或需要登录）"
+                 : "没找到选集 / 播放列表（可能由 JS 加载、需要登录，或该作品只有站外播放）", url: tocPageURL)
             skipRest(after: .toc)
             return out
         }
         out.ruleToc = tocA.rules
         if let n = tocA.note { out.notes.append(n) }
         out.stages.append(SMStageReport(kind: .toc, ok: true, score: tocA.score,
-                                        message: "\(tocA.chapters.count) 章" + (tocA.rules["nextTocUrl"] != nil ? "（含目录翻页）" : ""),
+                                        message: "\(tocA.chapters.count) \(kind == .text ? "章" : "集")" + (tocA.rules["nextTocUrl"] != nil ? "（含目录翻页）" : ""),
                                         samples: tocA.chapters.prefix(5).map { $0.title }, pageURL: tocPageURL))
 
-        // ⑤ 内容（按类型分派；audio / video 留给后续）
+        // ⑤ 内容（按类型分派）
         switch kind {
         case .text:
             guard let first = tocA.chapters.first else { return out }
@@ -1087,9 +1118,90 @@ struct SourceMakerPipeline {
             out.stages.append(SMStageReport(kind: .content, ok: true, score: c.score, message: msg,
                                             samples: [String(c.text.prefix(300))], pageURL: first.url))
         case .audio, .video:
-            fail(.content, "\(kind == .audio ? "音频" : "视频")书源的媒体地址探测尚未实现")
+            await mediaStage(&out, chapters: tocA.chapters, root: root)
         }
         return out
+    }
+
+    /// 媒体阶段：首集 → 静态探测（标签 / 苹果CMS / 脚本变量 / 正则 / iframe）→ 浏览器渲染再看一眼 → 嗅探兜底
+    private func mediaStage(_ out: inout SMGeneratedSource, chapters: [SMChapter], root: String) async {
+        guard let first = chapters.first else { return }
+        let noun = kind == .audio ? "音频" : "视频"
+        out.sampleChapterUrl = first.url
+        if SMMedia.isMediaURL(first.url, kind: kind) {
+            out.ruleContent = [:]
+            out.notes.append("选集链接本身就是\(noun)直链，正文规则留空即可播放。")
+            out.stages.append(SMStageReport(kind: .content, ok: true, score: 1, message: "选集即直链",
+                                            samples: [first.url], pageURL: first.url))
+            return
+        }
+        progress("打开首集《\(first.title)》…")
+        let cp = await fetcher.fetch(SMPageRequest(rule: first.url, key: nil, baseUrl: root))
+        if let e = cp.error {
+            fail(&out, "播放页打开失败：\(e)", url: first.url)
+            return
+        }
+        out.pages["content"] = cp
+        if let block = SourceMakerCore.detectBlock(cp.html) {
+            fail(&out, block, url: first.url)
+            return
+        }
+        let pageURL = cp.url.isEmpty ? first.url : cp.url
+        var m = SMMedia.analyzeMedia(html: cp.html, pageURL: pageURL, kind: kind)
+        var extraNotes: [String] = []
+        if m.method == .iframe, let iframe = m.iframeURL {
+            progress("播放器在 iframe 里，打开 iframe 页…")
+            let ip = await fetcher.fetch(SMPageRequest(rule: iframe, key: nil, baseUrl: root))
+            if ip.error == nil {
+                let inner = SMMedia.analyzeMedia(html: ip.html, pageURL: ip.url.isEmpty ? iframe : ip.url, kind: kind)
+                if let u = inner.mediaURL, inner.method != .iframe {
+                    m.mediaURL = u
+                    m.label = "iframe 页内的" + inner.label
+                }
+                extraNotes += inner.notes
+            }
+            let host = URL(string: iframe)?.host ?? iframe
+            extraNotes.append("播放器嵌在 iframe（\(host)）里：正文规则返回 iframe 地址，本 App 播放时嗅探该页"
+                              + (m.mediaURL != nil ? "（iframe 页能静态看到地址，嗅探应很快）" : "") + "。")
+        }
+        if m.mediaURL == nil, m.blocked == nil, !cp.viaWebView {
+            progress("静态页面没有\(noun)地址，改用浏览器内核渲染…")
+            let web = await fetcher.fetch(SMPageRequest(rule: first.url, key: nil, baseUrl: root, forceWebView: true))
+            if web.error == nil {
+                let r = SMMedia.analyzeMedia(html: web.html, pageURL: web.url.isEmpty ? pageURL : web.url, kind: kind)
+                if let u = r.mediaURL, r.method != .iframe {
+                    m.mediaURL = u
+                    m.label = "渲染后出现：" + r.label
+                    extraNotes.append("\(noun)地址由页面脚本生成，直连抓不到：播放时用 WebView 嗅探（已写 sourceRegex）。")
+                } else if r.method == .iframe, m.method == .sniff, let f = r.iframeURL {
+                    m.method = .iframe
+                    m.iframeURL = f
+                    m.label = "渲染后出现播放器 iframe"
+                    extraNotes.append("播放器 iframe 由脚本插入（\(URL(string: f)?.host ?? f)），播放时嗅探本页。")
+                }
+            }
+        }
+        out.ruleContent = m.rules
+        out.notes.append(contentsOf: m.notes + extraNotes)
+        if let b = m.blocked {
+            fail(&out, b, url: first.url)
+            return
+        }
+        let isStatic = m.isStatic && !m.label.hasPrefix("渲染后")
+        if !isStatic {
+            out.ruleContent["sourceRegex"] = SMMedia.sourceRegex(kind)
+            if out.ruleContent["content"] == nil || m.label.hasPrefix("渲染后") && m.method != .iframe {
+                out.ruleContent["content"] = SMMedia.sniffRule
+            }
+            out.notes.append("Android legado 播放这类源需手动给正文结果加 webView 选项；本 App 播放器会自动嗅探。")
+        }
+        let msg = isStatic ? "静态解析：\(m.label)" : "需嗅探：\(m.label)"
+        out.stages.append(SMStageReport(kind: .content, ok: true, score: isStatic ? 0.9 : (m.mediaURL != nil ? 0.6 : 0.35),
+                                        message: msg, samples: [m.mediaURL ?? pageURL], pageURL: first.url))
+    }
+
+    private func fail(_ out: inout SMGeneratedSource, _ msg: String, url: String) {
+        out.stages.append(SMStageReport(kind: .content, ok: false, score: 0, message: msg, pageURL: url))
     }
 
     static func addWebViewOption(_ rule: String) -> String {
