@@ -302,7 +302,11 @@ enum SourceMakerCore {
             return k == 1 ? "tag.\(tag)!0" : "tag.\(tag)[\(k):]"
         }
         if excluded.count <= 4 {
-            return "tag.\(tag)[!" + excluded.map(String.init).joined(separator: ",") + "]"
+            // 排除的是末尾几个（「全选 / 复制」之类的尾行）时用负索引，列表长度变化也不错位
+            let n = all.count
+            let tailOnly = excluded.allSatisfy { $0 >= n - 4 && $0 > n / 2 }
+            if tailOnly && excluded.count == 1 { return "tag.\(tag)!\(excluded[0] - n)" }
+            return "tag.\(tag)[!" + excluded.map { String(tailOnly ? $0 - n : $0) }.joined(separator: ",") + "]"
         }
         return "tag.\(tag)"
     }

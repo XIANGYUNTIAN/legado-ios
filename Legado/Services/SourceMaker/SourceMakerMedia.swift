@@ -174,7 +174,7 @@ enum SMMedia {
 
     static func regexRule(_ kind: SMContentKind) -> String {
         let alt = exts(kind).joined(separator: "|")
-        return #"@js:var h=String(result).replace(/\\\//g,'/');var m=h.match(/https?:\/\/[^\s"'<>]+?\.(?:"# + alt + #")(?:\?[^\s"'<>]*)?(?=["'\s<>]|$)/i);m?m[0]:''"#
+        return #"@js:var h=String(result).replace(/\\\//g,'/');var m=h.match(/https?:\/\/[^\s"'<>?&=]+?\.(?:"# + alt + #")(?:\?[^\s"'<>]*)?(?=["'\s<>&]|$)/i);m?m[0]:''"#
     }
 
     static func iframeParamRule(_ param: String) -> String {
@@ -273,9 +273,9 @@ enum SMMedia {
 
         // 4) 扩展名正则
         let alt = exts(kind).joined(separator: "|")
-        if let hit = firstMatch("https?://[^\\s\"'<>]+?\\.(?:\(alt))(?:\\?[^\\s\"'<>]*)?(?=[\"'\\s<>]|$)", in: unescaped, group: 0) {
+        if let hit = firstMatch("https?://[^\\s\"'<>?&=]+?\\.(?:\(alt))(?:\\?[^\\s\"'<>]*)?(?=[\"'\\s<>&]|$)", in: unescaped, group: 0) {
             return SMMediaAnalysis(method: .regex, mediaURL: hit, rules: ["content": regexRule(kind)],
-                                   notes: notes + (drm.map { [$0] } ?? []), blocked: drm, label: "页面内的 .\(URL(string: hit)?.pathExtension ?? "") 地址")
+                                   notes: notes + (drm.map { [$0] } ?? []), blocked: drm, label: "页面内的 .\(URL(string: hit)?.pathExtension ?? "媒体") 地址")
         }
 
         // 5) iframe
@@ -321,12 +321,12 @@ enum SMMedia {
 
     static func isEpisodeLike(_ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, t.count <= 60 else { return false }
+        guard !t.isEmpty, t.count <= 120 else { return false }
         if SourceMakerCore.matches(t, "^(更新|连载|完结|已完结|全[0-9]+|共[0-9]+)") { return false }
         return SourceMakerCore.matches(t, episodeHead) || SourceMakerCore.matches(t, episodeTail)
     }
 
-    static let playHint = "play|vod|bofang|/video|/v/|episode|/ep[0-9/_-]|listen|/ting|/audio|\\.mp3|\\.m4a|\\.m3u8|/sound|/track|/show/"
+    static let playHint = "vodplay|/play|play/|play[_-]|playurl|bofang|/video/|/v/|episode|/ep[0-9/_-]|listen|/ting|/audio/|\\.mp3|\\.m4a|\\.m3u8|\\.mp4|/sound|/track"
     static let pagerWords = "^(下一页|上一页|首页|尾页|末页|»|«|>|<|›|‹|下页|上页)$"
 
     struct EpisodeAnalysis {
@@ -343,7 +343,9 @@ enum SMMedia {
         var orderKeys: [ObjectIdentifier] = []
         for a in anchors {
             var unit = a
-            while let p = unit.parent, p.tag != "#root", p.elementChildren.count == 1, ["dd", "li", "span", "p", "td", "div", "b", "strong"].contains(p.tag) {
+            // 单元上提：父级只包这一个链接（可夹着复选框 / 图标），如资源站 <li><input …><a>第01集$…</a></li>
+            while let p = unit.parent, p.tag != "#root", ["dd", "li", "span", "p", "td", "div", "b", "strong"].contains(p.tag),
+                  p.elementChildren.count == 1 || (["li", "dd", "td", "p", "span"].contains(p.tag) && p.descendants(tag: "a").filter({ SourceMakerCore.isUsableHref($0.attr("href")) }).count == 1) {
                 unit = p
             }
             guard let c = unit.parent else { continue }
@@ -372,8 +374,20 @@ enum SMMedia {
         guard let best = cands.max(by: { (a, b) in
             (a.play ? 1 : 0, a.eps) < (b.play ? 1 : 0, b.eps)
         }) else { return nil }
-        let family = cands.filter { $0.shape == best.shape }
-        // 多线路：取文档顺序第一组
+        // 线路：以集名为主的各组（不同线路链接形状常不同：分享页 / m3u8 直链）
+        let epFamily = cands.filter { $0.eps >= 1 && $0.eps * 2 >= $0.items.count }
+        var family = epFamily.isEmpty ? cands.filter { $0.shape == best.shape } : epFamily
+        // 多线路：取文档顺序第一组；但若某组链接本身就是媒体直链（资源站 m3u8 线路），优先它（无需嗅探）
+        var preferDirect = false
+        if family.count > 1, let i = family.firstIndex(where: { c in
+            c.items.allSatisfy { a in
+                let u = SourceMakerCore.resolve(a.attr("href"), base: pageURL)
+                return isMediaURL(u, kind: .video) || isMediaURL(u, kind: .audio)
+            }
+        }), i > 0 {
+            family.insert(family.remove(at: i), at: 0)
+            preferDirect = true
+        }
         let pick = family[0]
 
         let rule = playlistRule(items: pick.items, container: pick.container, doc: doc)
@@ -401,10 +415,19 @@ enum SMMedia {
                 (names.count == family.count ? names[i + 1] : "第 \(i + 2) 组") + " \(c.items.count) 集"
             }
             note = "检测到 \(family.count) 组播放列表（线路）："
-                + "已取\(names.count == family.count ? "「\(names[0])」" : "第 1 组")（\(chapters.count) 集）；其余：" + others.joined(separator: "、")
+                + "已取\(names.count == family.count ? "「\(names[0])」" : (preferDirect ? "链接即直链的那组" : "第 1 组"))（\(chapters.count) 集）；其余：" + others.joined(separator: "、")
                 + "。换线路可把 chapterList 开头定位段的序号改掉（如 .0 → .1）。"
         }
-        var rules = ["chapterList": listRuleStr, "chapterName": "text", "chapterUrl": "href"]
+        // 集名：链接文字带地址（「第01集$https://…」）而 title 是干净集名时用 title
+        let titled = replayed.allSatisfy { a in
+            let t = a.attr("title").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !t.isEmpty && isEpisodeLike(t) && t.count < a.textContent.count
+        }
+        if titled {
+            let titles = (listRuleStr.hasPrefix("-") ? replayed.reversed() : replayed).map { $0.attr("title").trimmingCharacters(in: .whitespacesAndNewlines) }
+            for i in chapters.indices where i < titles.count { chapters[i].title = titles[i] }
+        }
+        var rules = ["chapterList": listRuleStr, "chapterName": titled ? "title" : "text", "chapterUrl": "href"]
         // 有声书目录常分页（每页 30 / 50 集）
         if let next = SourceMakerCore.nextPageRule(doc: doc, pageURL: pageURL, exclude: Set(chapters.map { $0.url })) {
             rules["nextTocUrl"] = next
@@ -415,7 +438,17 @@ enum SMMedia {
 
     /// 选中那组播放列表的规则：容器唯一 → 直接用；同 class 多组 → class.X.N；否则整页位置
     static func playlistRule(items: [SMNode], container: SMNode, doc: SMNode) -> String {
-        let tail = SourceMakerCore.indexed(tag: "a", items: items, scope: container)
+        var tails = [SourceMakerCore.indexed(tag: "a", items: items, scope: container)]
+        // 每集一个单元（li / dd …）且集链接是单元里第一个 <a>（后面跟着「报错」之类的链接）→ tag.li@tag.a.0
+        let units: [SMNode] = items.compactMap { a in
+            var u: SMNode? = a
+            while let x = u, let p = x.parent, p !== container { u = p }
+            return u === a ? nil : u
+        }
+        if units.count == items.count, let t = units.first?.tag, units.allSatisfy({ $0.tag == t }),
+           zip(units, items).allSatisfy({ u, a in u.descendants(tag: "a").first === a }) {
+            tails.append(SourceMakerCore.indexed(tag: t, items: units, scope: container) + "@tag.a.0")
+        }
         var bases: [String] = []
         if let s = SourceMakerCore.uniqueSelector(container, doc: doc) { bases.append(s) }
         for c in container.classes {
@@ -424,12 +457,14 @@ enum SMMedia {
         }
         if !container.id.isEmpty { bases.append("id.\(container.id)") }
         bases.append(SourceMakerCore.docSelector(container, doc: doc))
-        for b in bases {
-            let rule = b + "@" + tail
-            let got = SMRuleEval.elements(rule, root: doc)
-            if got.count == items.count, zip(got, items).allSatisfy({ $0 === $1 }) { return rule }
+        for tail in tails {
+            for b in bases {
+                let rule = b + "@" + tail
+                let got = SMRuleEval.elements(rule, root: doc)
+                if got.count == items.count, zip(got, items).allSatisfy({ $0 === $1 }) { return rule }
+            }
         }
-        return bases.last! + "@" + tail
+        return bases.last! + "@" + tails[0]
     }
 
     /// 线路名（tab 文字）：短文字，含「线路 / 播放源 / 资源 / 备用 / 云播 / 极速 …」
