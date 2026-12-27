@@ -47,5 +47,127 @@ check(!t.isFollowing, "user scroll -> browsing")
 check(ListeningFollowTracker.direction(viewChapter: 5, viewOffset: 0, spokenChapter: 3, spokenOffset: 0) == .behind, "earlier chapter is behind")
 check(ListeningFollowTracker.direction(viewChapter: 3, viewOffset: 100, spokenChapter: 3, spokenOffset: 900) == .ahead, "later offset is ahead")
 
+
+// MARK: 滚动模式：自由浏览静置 5 秒自动回到朗读处
+do {
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    var s = ListeningFollowTracker()
+    check(!s.shouldAutoResume(now: t0), "following never auto-resumes")
+    s.userScrolled(at: t0)
+    check(!s.isFollowing && s.browseReason == .scroll, "scroll -> browse(scroll)")
+    check(!s.shouldAutoResume(now: t0.addingTimeInterval(4.9)), "not before 5 s")
+    check(s.shouldAutoResume(now: t0.addingTimeInterval(5.0)), "auto-resume at 5 s")
+    check(abs((s.autoResumeRemaining(now: t0.addingTimeInterval(2)) ?? -1) - 3) < 0.001, "remaining 3 s")
+    // 继续拖动 / 减速：顺延
+    s.userScrolled(at: t0.addingTimeInterval(4))
+    check(!s.shouldAutoResume(now: t0.addingTimeInterval(5.5)), "new drag postpones")
+    s.userInteracted(at: t0.addingTimeInterval(8))
+    check(!s.shouldAutoResume(now: t0.addingTimeInterval(12.9)), "interaction postpones")
+    check(s.shouldAutoResume(now: t0.addingTimeInterval(13)), "resume 5 s after last interaction")
+    // 点「回到朗读处」立即恢复，清掉计时
+    s.snapBack()
+    check(s.isFollowing && s.browseReason == nil && s.lastInteraction == nil, "snapBack clears browse state")
+    check(s.autoResumeRemaining(now: t0) == nil, "no timer while following")
+    // 跳章引起的浏览不自动恢复；跳章后再拖动仍不自动恢复
+    s.userJumped(toChapter: 8, spokenChapter: 3)
+    check(s.browseReason == .jump, "jump reason")
+    s.userScrolled(at: t0)
+    check(s.browseReason == .jump && !s.shouldAutoResume(now: t0.addingTimeInterval(60)), "jump then scroll: no auto-resume")
+    // 分页模式翻页不自动恢复
+    s.resumeHere()
+    s.userTurnedPage(chapter: 3, pageRange: NSRange(location: 0, length: 10), spokenChapter: 3, spokenOffset: 50)
+    check(s.browseReason == .pageTurn && !s.shouldAutoResume(now: t0.addingTimeInterval(60)), "page turn: no auto-resume")
+    // 朗读追上来 -> 跟读，状态清空
+    s.speechAdvanced(viewChapter: 3, visibleRange: NSRange(location: 0, length: 100), spokenChapter: 3, spokenOffset: 50)
+    check(s.isFollowing && s.browseReason == nil, "speech catch-up clears reason")
+    // userInteracted 在跟读时无效
+    s.userInteracted(at: t0)
+    check(s.lastInteraction == nil, "interaction ignored while following")
+}
+
+// MARK: 滚动模式：视口顶部第一段
+do {
+    func f(_ ch: Int, _ off: Int, _ y: Double, _ h: Double, _ text: String) -> ScrollParagraphFrame {
+        ScrollParagraphFrame(chapter: ch, offset: off, minY: y, maxY: y + h, text: text)
+    }
+    let p0 = "第一段内容。"
+    let p1 = "第二段。很长的句子在这里继续！然后又是一句？最后一句。"
+    let frames = [
+        f(2, 0, 0, 40, p0),
+        f(2, 7, 50, 20, " "),              // 空白行
+        f(2, 9, 80, 200, p1),
+        f(2, 40, 290, 40, "第三段。"),
+        f(3, 0, 400, 40, "下一章第一段。"),
+    ]
+    var r = ScrollListeningPosition.topVisible(frames, viewportTop: 0, viewportHeight: 600)
+    check(r?.chapter == 2 && r?.offset == 0, "top at 0 -> first paragraph")
+    r = ScrollListeningPosition.topVisible(frames, viewportTop: 45, viewportHeight: 600)
+    check(r?.chapter == 2 && r?.offset == 9, "blank line skipped -> second paragraph head")
+    r = ScrollListeningPosition.topVisible(frames, viewportTop: 34, viewportHeight: 600)
+    check(r?.offset == 9, "paragraph showing only bottom 6pt is skipped")
+    r = ScrollListeningPosition.topVisible(frames, viewportTop: 90, viewportHeight: 600)
+    check(r?.offset == 9, "<=15% hidden -> paragraph head")
+    // 被裁 40%：估算段内位置后回退到句首
+    r = ScrollListeningPosition.topVisible(frames, viewportTop: 160, viewportHeight: 600)
+    let p1ns = p1 as NSString
+    let expectedIntra = ScrollListeningPosition.sentenceStart(in: p1, at: Int(0.4 * Double(p1ns.length)))
+    check(r?.offset == 9 + expectedIntra && expectedIntra > 0, "40% hidden -> sentence start inside paragraph (\(r?.offset ?? -1))")
+    // 被裁 ≥60% 且下一段可见 -> 下一段
+    r = ScrollListeningPosition.topVisible(frames, viewportTop: 220, viewportHeight: 600)
+    check(r?.offset == 40, ">=60% hidden -> next paragraph")
+    // 跨章：顶部落在下一章
+    r = ScrollListeningPosition.topVisible(frames, viewportTop: 395, viewportHeight: 600)
+    check(r?.chapter == 3 && r?.offset == 0, "next chapter paragraph")
+    check(ScrollListeningPosition.topVisible([], viewportTop: 0, viewportHeight: 600) == nil, "no frames -> nil")
+    check(ScrollListeningPosition.topVisible(frames, viewportTop: 2000, viewportHeight: 600) == nil, "past content -> nil")
+    // 乱序输入也按 minY 排
+    r = ScrollListeningPosition.topVisible(frames.reversed(), viewportTop: 0, viewportHeight: 600)
+    check(r?.offset == 0 && r?.chapter == 2, "unsorted input")
+
+    // 句首回退
+    let s1 = "甲乙。“丙丁！”戊己庚"
+    check(ScrollListeningPosition.sentenceStart(in: s1, at: 1) == 0, "sentence start: first sentence")
+    check(ScrollListeningPosition.sentenceStart(in: s1, at: 5) == 3, "sentence start: after 。")
+    check(ScrollListeningPosition.sentenceStart(in: s1, at: 9) == 8, "sentence start: closing quote stays with previous")
+    check(ScrollListeningPosition.sentenceStart(in: "无标点的一段", at: 4) == 0, "no punctuation -> 0")
+    check(ScrollListeningPosition.sentenceStart(in: "句子。", at: 3) == 0, "ender at end -> 0")
+    check(ScrollListeningPosition.sentenceStart(in: "a. b", at: 99) == 0, "ASCII period is not a sentence end (decimals)")
+}
+
+// MARK: 跟读滚动：朗读段保持在视口上三分之一
+do {
+    check(ScrollListeningPosition.needsFollowScroll(paragraphMinY: nil, viewportTop: 0, viewportHeight: 900), "unknown frame -> scroll")
+    check(!ScrollListeningPosition.needsFollowScroll(paragraphMinY: 1000, viewportTop: 1000, viewportHeight: 900), "at top edge -> stay")
+    check(!ScrollListeningPosition.needsFollowScroll(paragraphMinY: 1299, viewportTop: 1000, viewportHeight: 900), "inside upper third -> stay")
+    check(ScrollListeningPosition.needsFollowScroll(paragraphMinY: 1301, viewportTop: 1000, viewportHeight: 900), "below upper third -> scroll")
+    check(ScrollListeningPosition.needsFollowScroll(paragraphMinY: 990, viewportTop: 1000, viewportHeight: 900), "above viewport -> scroll")
+    check(ScrollListeningPosition.followAnchorY > 0 && ScrollListeningPosition.followAnchorY < 1.0 / 3, "anchor inside upper third")
+}
+
+
+// MARK: 从某偏移开始朗读（长按段落「从这里朗读」/「从此处续播」）
+do {
+    // 正文 "　　甲乙丙。\n\n　　丁戊！\n……\n　　己。"：
+    // 行起点 0 / 7 / 8 / 15 / 18；朗读段（跳过缩进、空行、纯标点行）起点 2 / 10 / 20，长度 4 / 3 / 2
+    let offsets = [2, 10, 20], lengths = [4, 3, 2]
+    func start(_ o: Int, inject: Bool = false) -> (Int, Int)? {
+        let offs = inject ? [0] + offsets : offsets
+        let lens = inject ? [3] + lengths : lengths
+        return ScrollListeningPosition.startParagraph(offsets: offs, lengths: lens,
+                                                     firstBody: inject ? 1 : 0, startOffset: o).map { ($0.index, $0.intra) }
+    }
+    check(start(0)! == (0, 0), "line start before indent of first paragraph -> paragraph 0 head")
+    check(start(8)! == (1, 0), "long-press 2nd line start (before indent) -> paragraph 1 head")
+    check(start(7)! == (1, 0), "blank line offset -> next paragraph")
+    check(start(15)! == (2, 0), "punctuation-only line -> next paragraph")
+    check(start(18)! == (2, 0), "3rd line start -> paragraph 2 head")
+    check(start(11)! == (1, 1), "intra-paragraph offset kept")
+    check(start(10)! == (1, 0), "exact paragraph start")
+    check(start(99)! == (2, 0), "past end -> last paragraph head")
+    check(start(0, inject: true)! == (1, 0), "injected title skipped")
+    check(start(8, inject: true)! == (2, 0), "with injected title: 2nd line -> index 2")
+    check(ScrollListeningPosition.startParagraph(offsets: [], lengths: [], firstBody: 0, startOffset: 5) == nil, "no paragraphs -> nil")
+}
+
 if failures > 0 { print("\(failures) failure(s)"); exit(1) }
 print("all listening follow checks passed")

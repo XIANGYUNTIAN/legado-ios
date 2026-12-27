@@ -314,11 +314,16 @@ struct ReaderParagraphsText: View, Equatable {
     let tracking: CGFloat
     let lineSpacing: CGFloat
     let color: Color
+    /// 滚动模式段落位置登记（引用类型、不参与相等判断）：听书从视口顶部第一段开始用
+    var frames: ScrollParagraphRegistry? = nil
+    /// 听书中正在朗读的行（行起点偏移）：高亮该行。只改背景、不改版面，开始 / 停止听书与跨章时正文不跳动
+    var highlightLine: Int? = nil
     let onAction: (ReaderParagraphAction, Int, String) -> Void
 
     static func == (a: ReaderParagraphsText, b: ReaderParagraphsText) -> Bool {
         a.chapter == b.chapter && a.text == b.text && a.font == b.font
             && a.tracking == b.tracking && a.lineSpacing == b.lineSpacing && a.color == b.color
+            && a.highlightLine == b.highlightLine
     }
 
     static func anchorID(chapter: Int, offset: Int) -> String { "p-\(chapter)-\(offset)" }
@@ -339,6 +344,12 @@ struct ReaderParagraphsText: View, Equatable {
             .multilineTextAlignment(.leading)
             .foregroundStyle(color)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.accentColor.opacity(highlightLine == offset ? 0.18 : 0))
+                    .padding(.vertical, -2)
+                    .padding(.horizontal, -4)
+            )
             .contentShape(Rectangle())
             .contextMenu {
                 if !line.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -354,6 +365,74 @@ struct ReaderParagraphsText: View, Equatable {
                 }
             }
             .id(Self.anchorID(chapter: chapter, offset: offset))
+            .modifier(ScrollParagraphFrameReporter(registry: frames, kind: .text, chapter: chapter,
+                                                   offset: offset, text: line))
+    }
+}
+
+/// 滚动模式各段在内容坐标系（readerContent）中的位置登记。
+///
+/// 引用类型、非 ObservableObject：段落布局变化时写入，不触发阅读页 body 重算；
+/// 内容坐标与滚动偏移无关，所以滚动时不会写。段落离开视图树（换章、切到听书逐段视图）时注销。
+/// kind 预留区分不同渲染（目前只有逐段正文 .text，key 用行起点）。
+final class ScrollParagraphRegistry {
+    enum Kind: String { case text = "p", speech = "t" }
+
+    private(set) var frames: [String: ScrollParagraphFrame] = [:]
+
+    static func key(_ kind: Kind, chapter: Int, offset: Int) -> String { "\(kind.rawValue)-\(chapter)-\(offset)" }
+
+    func set(_ kind: Kind, chapter: Int, offset: Int, rect: CGRect, text: String) {
+        frames[Self.key(kind, chapter: chapter, offset: offset)] = ScrollParagraphFrame(
+            chapter: chapter, offset: offset, minY: Double(rect.minY), maxY: Double(rect.maxY), text: text)
+    }
+
+    func remove(_ kind: Kind, chapter: Int, offset: Int) {
+        frames.removeValue(forKey: Self.key(kind, chapter: chapter, offset: offset))
+    }
+
+    func frame(_ kind: Kind, chapter: Int, offset: Int) -> ScrollParagraphFrame? {
+        frames[Self.key(kind, chapter: chapter, offset: offset)]
+    }
+
+    /// 指定章节范围内的正文段
+    func frames(in chapters: ClosedRange<Int>, kind: Kind = .text) -> [ScrollParagraphFrame] {
+        let prefix = kind.rawValue + "-"
+        return frames.compactMap { entry in
+            entry.key.hasPrefix(prefix) && chapters.contains(entry.value.chapter) ? entry.value : nil
+        }
+    }
+
+    func removeAll() { frames.removeAll() }
+}
+
+/// 段落位置上报：内容坐标系中的 frame 变化时登记，离开视图树时注销
+struct ScrollParagraphFrameReporter: ViewModifier {
+    let registry: ScrollParagraphRegistry?
+    let kind: ScrollParagraphRegistry.Kind
+    let chapter: Int
+    let offset: Int
+    let text: String
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let registry {
+            // GeometryReader + onAppear/onChange（iOS 17 起可靠）；内容坐标不随滚动变化，只在布局变化时触发
+            content
+                .background(
+                    GeometryReader { proxy in
+                        let rect = proxy.frame(in: .named("readerContent"))
+                        Color.clear
+                            .onAppear { registry.set(kind, chapter: chapter, offset: offset, rect: rect, text: text) }
+                            .onChange(of: rect) { _, newRect in
+                                registry.set(kind, chapter: chapter, offset: offset, rect: newRect, text: text)
+                            }
+                    }
+                )
+                .onDisappear { registry.remove(kind, chapter: chapter, offset: offset) }
+        } else {
+            content
+        }
     }
 }
 
