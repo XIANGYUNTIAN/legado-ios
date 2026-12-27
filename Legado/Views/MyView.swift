@@ -93,6 +93,13 @@ struct MyView: View {
 
                 VStack(spacing: 0) {
                     NavigationLink {
+                        CoverSettingsView()
+                    } label: {
+                        menuRow(title: "封面设置", systemImage: "photo.fill", tint: .pink)
+                    }
+                    .buttonStyle(.plain)
+                    Divider().padding(.leading, 52)
+                    NavigationLink {
                         AboutView()
                     } label: {
                         menuRow(title: "关于", systemImage: "info.circle.fill", tint: .blue)

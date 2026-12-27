@@ -8,6 +8,7 @@ struct BookCoverView: View {
     let book: Book
     var size: CGSize = CGSize(width: 44, height: 62)
     @EnvironmentObject private var bookStore: BookStore
+    @ObservedObject private var covers = CoverService.shared
     @State private var image: UIImage? = nil
 
     var body: some View {
@@ -22,7 +23,7 @@ struct BookCoverView: View {
         }
         .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-        .task { await load() }
+        .task(id: covers.revision(for: book.id)) { await load() }
     }
 
     private var placeholder: some View {
@@ -36,12 +37,15 @@ struct BookCoverView: View {
     }
 
     private func load() async {
-        guard image == nil else { return }
         let (img, remote) = await CoverService.shared.cover(for: book)
         await MainActor.run {
             image = img
             if let remote, book.coverRemoteURL == nil {
                 bookStore.setCoverURL(bookID: book.id, url: remote)
+            }
+            // 书架上的书显示的是生成封面（没封面 / 远程地址失效）：交给后台自动获取
+            if CoverService.shared.isShowingGenerated(book.id), bookStore.book(id: book.id) != nil {
+                CoverAutoFetcher.shared.trigger(.coverFailed)
             }
         }
     }
