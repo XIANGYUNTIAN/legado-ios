@@ -23,6 +23,15 @@
       "versions": [
         {
           "version": "1.0.0",
+          "buildVersion": "35",
+          "date": "2026-12-27T08:15:18Z",
+          "localizedDescription": "自 build-34 以来：\n- fix(ui): 书架大标题被 chips 行背景盖住发白（build 35）\n- ci(dist): also publish source-cn.json with gh-proxy.com mirror downloads",
+          "downloadURL": "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-35/Legado.ipa",
+          "size": 22883116,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.0.0",
           "buildVersion": "34",
           "date": "2026-12-27T07:05:11Z",
           "localizedDescription": "最近提交：\n- ci(dist): appPermissions.privacy 从 IPA 的 Info.plist 自动生成（AltStore 2.0 会核对权限声明）\n- feat(dist): AltStore/SideStore 源自动发布 + App 内检查更新（build 34）\n- video: don't pass cookie-jar marker header to player/sniffer\n- WIP stability: TTS lock-screen artwork from book cover\n- WIP stability: VideoReaderView + RuleTestView through ChapterLoader engine config\n- WIP stability: local-book purify fully off main, parallel with order preserved; rule test preview async\n- WIP stability: route regex compilation through RegexCache\n- WIP stability: RegexCache, ChapterCache cap/orphans, cache settings, harness (build 33)\n- fix(maker-av): 苹果CMS 播放配置先按严格 JSON 取顶层键\n- test(maker-av): 资源站多线路夹具；线路名随直链优先重排\n- fix(maker-av): 制作页 kind 局部变量先声明；字体三元显式 Font\n- feat(cover): 自动获取封面——内嵌封面/书源搜索/封面规则/豆瓣、换封面、相册、封面缓存上限（build 31）\n- fix(maker-av): 资源站选集（单元含报错链接、直链线路优先、title 作集名）、媒体正则跳过 ?url= 外壳、尾行负索引\n- feat(maker): 制作书源支持有声（type 1）/ 视频（type 4）（build 30）\n- wip(maker-av): 苹果CMS/有声夹具 + 媒体单元测试；搜索：封面+标题同书链接不算重复单元",
@@ -38,10 +47,10 @@
         }
       },
       "version": "1.0.0",
-      "versionDate": "2026-12-27T07:05:11Z",
-      "versionDescription": "最近提交：\n- ci(dist): appPermissions.privacy 从 IPA 的 Info.plist 自动生成（AltStore 2.0 会核对权限声明）\n- feat(dist): AltStore/SideStore 源自动发布 + App 内检查更新（build 34）\n- video: don't pass cookie-jar marker header to player/sniffer\n- WIP stability: TTS lock-screen artwork from book cover\n- WIP stability: VideoReaderView + RuleTestView through ChapterLoader engine config\n- WIP stability: local-book purify fully off main, parallel with order preserved; rule test preview async\n- WIP stability: route regex compilation through RegexCache\n- WIP stability: RegexCache, ChapterCache cap/orphans, cache settings, harness (build 33)\n- fix(maker-av): 苹果CMS 播放配置先按严格 JSON 取顶层键\n- test(maker-av): 资源站多线路夹具；线路名随直链优先重排\n- fix(maker-av): 制作页 kind 局部变量先声明；字体三元显式 Font\n- feat(cover): 自动获取封面——内嵌封面/书源搜索/封面规则/豆瓣、换封面、相册、封面缓存上限（build 31）\n- fix(maker-av): 资源站选集（单元含报错链接、直链线路优先、title 作集名）、媒体正则跳过 ?url= 外壳、尾行负索引\n- feat(maker): 制作书源支持有声（type 1）/ 视频（type 4）（build 30）\n- wip(maker-av): 苹果CMS/有声夹具 + 媒体单元测试；搜索：封面+标题同书链接不算重复单元",
-      "downloadURL": "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-34/Legado.ipa",
-      "size": 22884008
+      "versionDate": "2026-12-27T08:15:18Z",
+      "versionDescription": "自 build-34 以来：\n- fix(ui): 书架大标题被 chips 行背景盖住发白（build 35）\n- ci(dist): also publish source-cn.json with gh-proxy.com mirror downloads",
+      "downloadURL": "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-35/Legado.ipa",
+      "size": 22883116
     }
   ],
   "news": []
