@@ -1,0 +1,48 @@
+{
+  "name": "阅读（果）",
+  "identifier": "io.github.xiangyuntian.legado-ios",
+  "subtitle": "阅读（果）自动更新源",
+  "description": "XIANGYUNTIAN/legado-ios 的构建，由 GitHub Actions 自动发布。",
+  "iconURL": "https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/icon.png",
+  "website": "https://github.com/XIANGYUNTIAN/legado-ios",
+  "tintColor": "#C8553D",
+  "featuredApps": [
+    "com.legado.ios"
+  ],
+  "apps": [
+    {
+      "name": "阅读（果）",
+      "bundleIdentifier": "com.legado.ios",
+      "developerName": "XIANGYUNTIAN",
+      "subtitle": "legado 书源兼容的 iOS 阅读器",
+      "localizedDescription": "阅读（果）是 legado-E（阅读Sigma，GPL-3.0）的 iOS 复刻：兼容 legado 书源，书架、分页/滚动阅读、听书、漫画、视频、RSS、替换净化、换源、WebDAV 备份等。\n\n本应用不提供任何内容，需自行导入书源。源码：https://github.com/XIANGYUNTIAN/legado-ios",
+      "iconURL": "https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/icon.png",
+      "tintColor": "#C8553D",
+      "category": "entertainment",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "buildVersion": "34",
+          "date": "2026-12-27T06:58:13Z",
+          "localizedDescription": "最近提交：\n- feat(dist): AltStore/SideStore 源自动发布 + App 内检查更新（build 34）\n- video: don't pass cookie-jar marker header to player/sniffer\n- WIP stability: TTS lock-screen artwork from book cover\n- WIP stability: VideoReaderView + RuleTestView through ChapterLoader engine config\n- WIP stability: local-book purify fully off main, parallel with order preserved; rule test preview async\n- WIP stability: route regex compilation through RegexCache\n- WIP stability: RegexCache, ChapterCache cap/orphans, cache settings, harness (build 33)\n- fix(maker-av): 苹果CMS 播放配置先按严格 JSON 取顶层键\n- test(maker-av): 资源站多线路夹具；线路名随直链优先重排\n- fix(maker-av): 制作页 kind 局部变量先声明；字体三元显式 Font\n- feat(cover): 自动获取封面——内嵌封面/书源搜索/封面规则/豆瓣、换封面、相册、封面缓存上限（build 31）\n- fix(maker-av): 资源站选集（单元含报错链接、直链线路优先、title 作集名）、媒体正则跳过 ?url= 外壳、尾行负索引\n- feat(maker): 制作书源支持有声（type 1）/ 视频（type 4）（build 30）\n- wip(maker-av): 苹果CMS/有声夹具 + 媒体单元测试；搜索：封面+标题同书链接不算重复单元\n- wip(maker-av): 选集识别 + 媒体直链探测核心（SourceMakerMedia）",
+          "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-34/Legado.ipa",
+          "size": 22883810,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "用于扫描书源二维码"
+        }
+      },
+      "version": "1.0.0",
+      "versionDate": "2026-12-27T06:58:13Z",
+      "versionDescription": "最近提交：\n- feat(dist): AltStore/SideStore 源自动发布 + App 内检查更新（build 34）\n- video: don't pass cookie-jar marker header to player/sniffer\n- WIP stability: TTS lock-screen artwork from book cover\n- WIP stability: VideoReaderView + RuleTestView through ChapterLoader engine config\n- WIP stability: local-book purify fully off main, parallel with order preserved; rule test preview async\n- WIP stability: route regex compilation through RegexCache\n- WIP stability: RegexCache, ChapterCache cap/orphans, cache settings, harness (build 33)\n- fix(maker-av): 苹果CMS 播放配置先按严格 JSON 取顶层键\n- test(maker-av): 资源站多线路夹具；线路名随直链优先重排\n- fix(maker-av): 制作页 kind 局部变量先声明；字体三元显式 Font\n- feat(cover): 自动获取封面——内嵌封面/书源搜索/封面规则/豆瓣、换封面、相册、封面缓存上限（build 31）\n- fix(maker-av): 资源站选集（单元含报错链接、直链线路优先、title 作集名）、媒体正则跳过 ?url= 外壳、尾行负索引\n- feat(maker): 制作书源支持有声（type 1）/ 视频（type 4）（build 30）\n- wip(maker-av): 苹果CMS/有声夹具 + 媒体单元测试；搜索：封面+标题同书链接不算重复单元\n- wip(maker-av): 选集识别 + 媒体直链探测核心（SourceMakerMedia）",
+      "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-34/Legado.ipa",
+      "size": 22883810
+    }
+  ],
+  "news": []
+}
