@@ -109,7 +109,7 @@ final class BookStore: ObservableObject {
 
         let baseName = (suggestedName?.isEmpty == false ? suggestedName! : source.deletingPathExtension().lastPathComponent)
         let fileMeta = BookMetadataParser.parseFileName(source.lastPathComponent)
-        let displayBase = fileMeta.title ?? BookMetadataParser.cleanTitle(baseName)
+        let displayBase: String = fileMeta.title ?? BookMetadataParser.cleanTitle(baseName)
         let safeName = Self.safeFileStem(displayBase)
         let fileName = "\(safeName.isEmpty ? "comic" : safeName)_\(String(UUID().uuidString.prefix(8))).cbz"
         let dest = booksDir.appendingPathComponent(fileName)
@@ -125,13 +125,17 @@ final class BookStore: ObservableObject {
         }
 
         let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value
-        let metaTitle = [info.metadata.series, info.metadata.title]
-            .compactMap { $0.map(BookMetadataParser.cleanTitle) }
-            .first { !BookMetadataParser.isUnusableTitle($0) }
+        var metaTitle: String? = nil
+        for candidate in [info.metadata.series, info.metadata.title] {
+            guard let raw = candidate else { continue }
+            let cleaned: String = BookMetadataParser.cleanTitle(raw)
+            if !BookMetadataParser.isUnusableTitle(cleaned) { metaTitle = cleaned; break }
+        }
+        let fallbackTitle: String = BookMetadataParser.isUnusableTitle(displayBase) ? "未命名漫画" : displayBase
         let metaAuthor = BookMetadataParser.plausibleAuthor(info.metadata.author)
         var book = Book(
             id: UUID().uuidString,
-            title: metaTitle ?? (BookMetadataParser.isUnusableTitle(displayBase) ? "未命名漫画" : displayBase),
+            title: metaTitle ?? fallbackTitle,
             author: metaAuthor ?? fileMeta.author ?? "未知",
             format: .cbz,
             fileRelativePath: "Books/\(fileName)",
