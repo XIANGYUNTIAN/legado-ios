@@ -14,7 +14,7 @@ struct MyView: View {
     @ObservedObject private var history = ReadHistoryStore.shared
 
     @State private var showCheck = false
-    @State private var showReaderSettings = false
+    @State private var showMaker = false
     @State private var showNoSourceAlert = false
 
     private let columns = [
@@ -27,6 +27,8 @@ struct MyView: View {
     // - 订阅源：底部「订阅」标签页本身就是订阅源管理
     // - 书架布局 / 列数：书架右上 ⋯
     // - 替换净化总开关：替换净化页顶部
+    // - 阅读设置：阅读界面菜单里调出，这里不再单列
+    // - 制作书源：与书源管理并列成磁贴（原藏在书源管理 + 菜单里）
     // 原「设置」页（SettingsView）全部条目与上述重复，已移除。
     var body: some View {
         ScrollView {
@@ -40,6 +42,12 @@ struct MyView: View {
                     } label: {
                         LGTile(title: "书源管理", systemImage: "server.rack",
                                tint: .blue, subtitle: "\(sourceStore.sources.count) 个 · 导入 / 扫码")
+                    }
+                    .buttonStyle(.plain)
+
+                    Button { showMaker = true } label: {
+                        LGTile(title: "制作书源", systemImage: "wand.and.stars",
+                               tint: .indigo, subtitle: "输入网址 · 自动生成")
                     }
                     .buttonStyle(.plain)
 
@@ -58,17 +66,12 @@ struct MyView: View {
                     NavigationLink {
                         ReplaceRuleListView()
                     } label: {
-                        LGTile(title: "替换净化", systemImage: "wand.and.stars",
+                        LGTile(title: "替换净化", systemImage: "text.badge.checkmark",
                                tint: .purple,
                                subtitle: replaceStore.isGloballyEnabled ? "\(replaceStore.rules.count) 条 · 已启用" : "已关闭")
                     }
                     .buttonStyle(.plain)
 
-                    Button { showReaderSettings = true } label: {
-                        LGTile(title: "阅读设置", systemImage: "textformat.size",
-                               tint: .indigo, subtitle: "字体 / 背景 / 翻页")
-                    }
-                    .buttonStyle(.plain)
                 }
 
                 sectionTitle("数据")
@@ -129,12 +132,9 @@ struct MyView: View {
                 showsApplySelection: false
             )
         }
-        .sheet(isPresented: $showReaderSettings) {
-            ReaderSettingsPreviewSheet(settings: readerSettings) {
-                showReaderSettings = false
-            }
-            .presentationDetents([.large])
-            .presentationDragIndicator(.hidden)
+        .sheet(isPresented: $showMaker) {
+            SourceMakerView()
+                .environmentObject(sourceStore)
         }
         .alert("还没有书源", isPresented: $showNoSourceAlert) {
             Button("好", role: .cancel) { }
