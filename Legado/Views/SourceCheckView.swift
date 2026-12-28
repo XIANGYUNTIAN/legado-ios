@@ -17,6 +17,8 @@ struct SourceCheckView: View {
     let sources: [BookSource]
     let onApplySelection: (Set<String>) -> Void
     let onDelete: (Set<String>) -> Void
+    /// 「禁用失效源」：停用而不删除（可在书源管理里重新启用）
+    let onDisable: ((Set<String>) -> Void)?
     /// 是否显示「返回列表并选中」：从「我的 › 书源校验」独立打开时没有可回填的列表，隐藏该按钮
     let showsApplySelection: Bool
 
@@ -33,7 +35,10 @@ struct SourceCheckView: View {
     @State private var doneCount = 0
     @State private var elapsedSeconds = 0
     @State private var isRunning = false
-    @State private var failedFirst = true
+    @AppStorage("legado.sourceCheck.sort") private var sortRaw: String = SourceCheckSort.problem.rawValue
+    /// 本次已一键禁用的失效源（按钮变成「已禁用」，避免重复点）
+    @State private var disabledIDs: Set<String> = []
+    @State private var toast: String?
     @State private var showDeleteConfirm = false
     @State private var deleteMode: DeleteMode = .selected
     @State private var runTask: Task<Void, Never>?
@@ -42,10 +47,12 @@ struct SourceCheckView: View {
     init(sources: [BookSource],
          onApplySelection: @escaping (Set<String>) -> Void,
          onDelete: @escaping (Set<String>) -> Void,
+         onDisable: ((Set<String>) -> Void)? = nil,
          showsApplySelection: Bool = true) {
         self.sources = sources
         self.onApplySelection = onApplySelection
         self.onDelete = onDelete
+        self.onDisable = onDisable
         self.showsApplySelection = showsApplySelection
     }
 
@@ -78,29 +85,7 @@ struct SourceCheckView: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     HStack(spacing: 12) {
-                        Menu {
-                            Button(role: .destructive) {
-                                checked = failedIDSet
-                                deleteMode = .failed
-                                showDeleteConfirm = true
-                            } label: {
-                                Label("一键删除全部失效（\(failedCount)）", systemImage: "trash")
-                            }
-                            .disabled(failedCount == 0 || isRunning)
-
-                            Button(role: .destructive) {
-                                // 已排除每组保留项，删完每组恰好剩 1 个
-                                checked = duplicateIDSet
-                                deleteMode = .duplicate
-                                showDeleteConfirm = true
-                            } label: {
-                                Label("一键删除全部重复（\(duplicateCount)）",
-                                      systemImage: "arrow.triangle.2.circlepath")
-                            }
-                            .disabled(duplicateCount == 0 || isRunning)
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
+                        // 一键禁用 / 删除失效、删除重复：检测完成后直接显示在底部操作区，不再收在 ⋯ 里
                         if isRunning {
                             Button("停止") { stop(); syncAutoSelection() }
                         } else {
@@ -118,6 +103,18 @@ struct SourceCheckView: View {
                 Button("取消", role: .cancel) { }
             } message: {
                 Text(deleteMessage)
+            }
+            .overlay(alignment: .top) {
+                if let toast {
+                    Text(toast)
+                        .font(.footnote)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.top, 8)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .allowsHitTesting(false)
+                }
             }
             .onAppear { start() }
             .onDisappear { stop() }
@@ -160,8 +157,19 @@ struct SourceCheckView: View {
 
     private var actionBar: some View {
         VStack(spacing: 10) {
+            if !isRunning && (failedCount > 0 || duplicateCount > 0) {
+                quickActions
+            }
             HStack(spacing: 16) {
-                Button(failedFirst ? "问题优先" : "按原顺序") { failedFirst.toggle() }
+                Menu {
+                    Picker("排序", selection: $sortRaw) {
+                        ForEach(SourceCheckSort.allCases) { k in
+                            Text(k.rawValue).tag(k.rawValue)
+                        }
+                    }
+                } label: {
+                    Label(sortMode.rawValue, systemImage: "arrow.up.arrow.down")
+                }
                 Spacer()
                 Button("全选失效") { apply(selection: failedIDSet) }
                     .disabled(failedIDSet.isEmpty)
@@ -202,6 +210,64 @@ struct SourceCheckView: View {
         }
         .padding()
         .background(.regularMaterial)
+    }
+
+    /// 检测完成后的一键处理：禁用失效（可恢复）/ 删除失效（确认）/ 删除重复（确认）
+    private var quickActions: some View {
+        let failed = failedIDSet
+        let pendingDisable = failed.subtracting(disabledIDs)
+        return HStack(spacing: 8) {
+            if failedCount > 0, onDisable != nil {
+                Button {
+                    onDisable?(pendingDisable)
+                    disabledIDs.formUnion(pendingDisable)
+                    showToast("已禁用 \(pendingDisable.count) 个失效源，可在书源管理里重新启用")
+                } label: {
+                    Label(pendingDisable.isEmpty ? "已禁用失效源" : "禁用失效源（\(pendingDisable.count)）",
+                          systemImage: "pause.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(pendingDisable.isEmpty)
+            }
+            if failedCount > 0 {
+                Button(role: .destructive) {
+                    checked = failed
+                    deleteMode = .failed
+                    showDeleteConfirm = true
+                } label: {
+                    Label("删除失效源（\(failedCount)）", systemImage: "trash")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+            }
+            if duplicateCount > 0 {
+                Button(role: .destructive) {
+                    // 已排除每组保留项，删完每组恰好剩 1 个
+                    checked = duplicateIDSet
+                    deleteMode = .duplicate
+                    showDeleteConfirm = true
+                } label: {
+                    Label("删除重复（\(duplicateCount)）", systemImage: "square.on.square")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+            }
+        }
+        .font(.subheadline)
+        .labelStyle(.titleOnly)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation { toast = text }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            withAnimation { if toast == text { toast = nil } }
+        }
     }
 
     // MARK: - 重复分组行
@@ -254,6 +320,12 @@ struct SourceCheckView: View {
                     .lineLimit(1)
             }
             Spacer()
+            if let record, record.milliseconds > 0, state != .unknown {
+                Text(SourceCheckOrdering.msText(record.milliseconds))
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(state == .failed ? Color.red.opacity(0.8) : Color.secondary)
+            }
             if state == .failed || isDuplicate {
                 Button {
                     toggle(target.id)
@@ -265,10 +337,6 @@ struct SourceCheckView: View {
                                          ? Color.accentColor : Color.secondary)
                 }
                 .buttonStyle(.borderless)
-            } else if let record {
-                Text("\(record.milliseconds) ms")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
             }
         }
         .padding(.vertical, 2)
@@ -349,6 +417,10 @@ struct SourceCheckView: View {
             }
             elapsedSeconds = Int(Date().timeIntervalSince(begun))
             isRunning = false
+            // 可用源的耗时写回，书源管理「按响应时间」排序直接用
+            var okMs: [String: Int] = [:]
+            for r in results.values where r.state == .ok && r.milliseconds > 0 { okMs[r.id] = r.milliseconds }
+            SourceResponseTimes.record(okMs)
         }
     }
 
@@ -423,13 +495,24 @@ struct SourceCheckView: View {
         }
     }
 
+    private var sortMode: SourceCheckSort { SourceCheckSort(rawValue: sortRaw) ?? .problem }
+
+    /// 检测中保持原顺序（不跳动）；完成后按所选排序
     private var displayTargets: [SourceCheckTarget] {
-        guard failedFirst, !isRunning else { return targets }
-        return targets.enumerated().sorted { a, b in
-            let ra = problemRank(a.element.id), rb = problemRank(b.element.id)
-            if ra != rb { return ra < rb }
-            return a.offset < b.offset
-        }.map { $0.element }
+        guard !isRunning, sortMode != .original else { return targets }
+        let status: [String: SourceCheckOrdering.Status] = results.mapValues {
+            switch $0.state {
+            case .ok: return .ok
+            case .failed: return .failed
+            case .unknown: return .unknown
+            case .cancelled: return .cancelled
+            }
+        }
+        let order = SourceCheckOrdering.order(ids: targets.map(\.id), status: status,
+                                              ms: results.mapValues(\.milliseconds),
+                                              duplicates: duplicateIDSet, mode: sortMode)
+        let byID = Dictionary(targets.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return order.compactMap { byID[$0] }
     }
 
     private func problemRank(_ id: String) -> Int {

@@ -108,6 +108,9 @@ jobs:
       - name: Logic tests (local book title / author metadata parsing)
         run: bash tools/book_meta_harness/run.sh
 
+      - name: Logic tests (source check result ordering)
+        run: bash tools/source_check_harness/run.sh
+
       - name: Logic tests (release notes generator)
         run: python3 tools/altstore/make_notes.py --self-test
 
