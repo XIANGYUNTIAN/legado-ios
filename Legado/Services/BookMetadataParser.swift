@@ -101,7 +101,7 @@ enum BookMetadataParser {
         if genericNames.contains(t) { return true }
         if t.range(of: #"^[0-9\s_\-.]+$"#, options: .regularExpression) != nil { return true }
         // 新建文本文档 (2) / download(1)
-        let stripped = t.replacingOccurrences(of: #"\s*[\(（]\d+[\)）]$"#, with: "", options: .regularExpression)
+        let stripped = t.replacingOccurrences(of: #"\s*[\(（][0-9０-９]+[\)）]$"#, with: "", options: .regularExpression)
         return genericNames.contains(stripped)
     }
 
@@ -121,7 +121,8 @@ enum BookMetadataParser {
     static func isNote(_ s: String) -> Bool {
         let t = s.lowercased().trimmingCharacters(in: .whitespaces)
         if t.isEmpty { return true }
-        if t.range(of: #"\d"#, options: .regularExpression) != nil { return true }
+        // 只认阿拉伯数字（含全角）：Apple 平台上正则 \d 会匹配「三」「四」「一」等汉字数字，把「张三」「李四」误判为注记
+        if t.range(of: #"[0-9０-９]"#, options: .regularExpression) != nil { return true }
         if noteKeywords.contains(where: { t.contains($0) }) { return true }
         if t.range(of: #"[零〇一二三四五六七八九十百千两]+\s*[章卷册集部回话篇季]"#, options: .regularExpression) != nil { return true }
         if t.range(of: #"^(fin|end)$"#, options: .regularExpression) != nil { return true }
@@ -342,7 +343,7 @@ enum BookMetadataParser {
     }
 
     private static func looksLikeChapterHeading(_ s: String) -> Bool {
-        s.range(of: #"^(第\s*[0-9零〇一二三四五六七八九十百千两]+\s*[章节回卷集部篇]|序章|楔子|序言|前言|引子|chapter\s*\d)"#,
+        s.range(of: #"^(第\s*[0-9零〇一二三四五六七八九十百千两]+\s*[章节回卷集部篇]|序章|楔子|序言|前言|引子|chapter\s*[0-9０-９])"#,
                 options: [.regularExpression, .caseInsensitive]) != nil
     }
 

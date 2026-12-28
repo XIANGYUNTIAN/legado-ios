@@ -676,23 +676,28 @@ extension BookStore {
     func migrateLocalMetadataIfNeeded() {
         guard !UserDefaults.standard.bool(forKey: Self.metadataMigrationKey) else { return }
         let docs = documentsDirectory
-        let targets: [(id: String, url: URL, format: BookFormat, name: String, titleBad: Bool)] = books.compactMap { b in
+        typealias Target = (id: String, url: URL, format: BookFormat, name: String, titleBad: Bool)
+        var targets: [Target] = []
+        for b in books {
             guard b.isLocalFile, BookMetadataParser.needsMigration(title: b.title, author: b.author),
-                  let rel = b.fileRelativePath else { return nil }
-            return (b.id, docs.appendingPathComponent(rel), b.format, Self.migrationFileName(b),
-                    BookMetadataParser.isUnusableTitle(b.title))
+                  let rel = b.fileRelativePath else { continue }
+            let t: Target = (id: b.id, url: docs.appendingPathComponent(rel), format: b.format,
+                             name: Self.migrationFileName(b), titleBad: BookMetadataParser.isUnusableTitle(b.title))
+            targets.append(t)
         }
+        let snapshot = targets
         guard !targets.isEmpty else {
             UserDefaults.standard.set(true, forKey: Self.metadataMigrationKey)
             return
         }
         Task { [weak self] in
             let results = await Task.detached(priority: .utility) { () -> [(String, BookMetadataParser.Meta, Bool, String)] in
-                targets.compactMap { t in
-                    guard FileManager.default.fileExists(atPath: t.url.path) else { return nil }
-                    return (t.id, BookMetadataReader.read(fileURL: t.url, format: t.format, fileName: t.name),
-                            t.titleBad || t.format != .cbz, t.name)
+                var out: [(String, BookMetadataParser.Meta, Bool, String)] = []
+                for t in snapshot where FileManager.default.fileExists(atPath: t.url.path) {
+                    let meta = BookMetadataReader.read(fileURL: t.url, format: t.format, fileName: t.name)
+                    out.append((t.id, meta, t.titleBad || t.format != .cbz, t.name))
                 }
+                return out
             }.value
             self?.applyMigration(results)
         }
