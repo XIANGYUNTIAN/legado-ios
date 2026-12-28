@@ -23,6 +23,15 @@
       "versions": [
         {
           "version": "1.0.0",
+          "buildVersion": "39",
+          "date": "2026-12-28T03:52:37Z",
+          "localizedDescription": "本次更新\n- 定时到点读完当前句后退出听书\n- 书源校验后可一键禁用或删除失效源，按响应时间排序并显示每个源耗时\n- 「作者_书名」命名的本地书不再把书名和作者读反，导入后自动用书源核对\n- 听书定时新增本章结束停止与自定义时长，到点前逐渐调低音量，锁屏显示剩余时间\n- 滚动模式听书遇到比屏幕还长的段落会跟着朗读句走，不再滚出屏幕\n- 书架右上直接导入本地书；空书架按有无书源引导导入书源、制作书源或搜索\n- 书源管理顶部直接露出粘贴/网址、本地文件、扫码、导出",
+          "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-39/Legado.ipa",
+          "size": 23094491,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.0.0",
           "buildVersion": "38",
           "date": "2026-12-28T02:15:17Z",
           "localizedDescription": "本次更新\n- 常规修复与优化",
@@ -74,10 +83,10 @@
         }
       },
       "version": "1.0.0",
-      "versionDate": "2026-12-28T02:15:17Z",
-      "versionDescription": "本次更新\n- 常规修复与优化",
-      "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-38/Legado.ipa",
-      "size": 23033284
+      "versionDate": "2026-12-28T03:52:37Z",
+      "versionDescription": "本次更新\n- 定时到点读完当前句后退出听书\n- 书源校验后可一键禁用或删除失效源，按响应时间排序并显示每个源耗时\n- 「作者_书名」命名的本地书不再把书名和作者读反，导入后自动用书源核对\n- 听书定时新增本章结束停止与自定义时长，到点前逐渐调低音量，锁屏显示剩余时间\n- 滚动模式听书遇到比屏幕还长的段落会跟着朗读句走，不再滚出屏幕\n- 书架右上直接导入本地书；空书架按有无书源引导导入书源、制作书源或搜索\n- 书源管理顶部直接露出粘贴/网址、本地文件、扫码、导出",
+      "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-39/Legado.ipa",
+      "size": 23094491
     }
   ],
   "news": []
