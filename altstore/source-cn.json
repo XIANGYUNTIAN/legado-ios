@@ -23,6 +23,15 @@
       "versions": [
         {
           "version": "1.0.0",
+          "buildVersion": "37",
+          "date": "2026-12-28T01:14:59Z",
+          "localizedDescription": "本次更新\n- 「我的」新增制作书源磁贴，与书源管理并列；移除重复的阅读设置入口",
+          "downloadURL": "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-37/Legado.ipa",
+          "size": 23034258,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.0.0",
           "buildVersion": "36",
           "date": "2026-12-28T00:42:00Z",
           "localizedDescription": "本次更新\n- 漫画包导入书名显式类型，修复 Optional 未解包编译错误\n- 注记判定只认阿拉伯数字，修复「张三」「李四」「第一序列」作者被当成注记（Apple 平台正则 \\d 匹配汉字数字）；迁…\n- 发现页 legado-E 分类控件 + 磁盘缓存；制作书源媒体增强\n- 本地书自动识别书名作者、编辑书籍信息；更新页国内镜像线路；简洁中文更新说明\n- 滚动模式听书从视口顶部第一段开始 + 跟读静置 5 秒自动恢复 + 跨章平滑跟读",
@@ -56,10 +65,10 @@
         }
       },
       "version": "1.0.0",
-      "versionDate": "2026-12-28T00:42:00Z",
-      "versionDescription": "本次更新\n- 漫画包导入书名显式类型，修复 Optional 未解包编译错误\n- 注记判定只认阿拉伯数字，修复「张三」「李四」「第一序列」作者被当成注记（Apple 平台正则 \\d 匹配汉字数字）；迁…\n- 发现页 legado-E 分类控件 + 磁盘缓存；制作书源媒体增强\n- 本地书自动识别书名作者、编辑书籍信息；更新页国内镜像线路；简洁中文更新说明\n- 滚动模式听书从视口顶部第一段开始 + 跟读静置 5 秒自动恢复 + 跨章平滑跟读",
-      "downloadURL": "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-36/Legado.ipa",
-      "size": 23038207
+      "versionDate": "2026-12-28T01:14:59Z",
+      "versionDescription": "本次更新\n- 「我的」新增制作书源磁贴，与书源管理并列；移除重复的阅读设置入口",
+      "downloadURL": "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-37/Legado.ipa",
+      "size": 23034258
     }
   ],
   "news": []
