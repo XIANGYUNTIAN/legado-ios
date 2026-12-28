@@ -3,7 +3,7 @@
   "identifier": "io.github.xiangyuntian.legado-ios.cn",
   "subtitle": "阅读（果）自动更新源（国内镜像下载）",
   "description": "XIANGYUNTIAN/legado-ios 的构建，由 GitHub Actions 自动发布。",
-  "iconURL": "https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/icon.png",
+  "iconURL": "https://gh-proxy.com/https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/icon.png",
   "website": "https://github.com/XIANGYUNTIAN/legado-ios",
   "tintColor": "#C8553D",
   "featuredApps": [
@@ -16,11 +16,20 @@
       "developerName": "XIANGYUNTIAN",
       "subtitle": "legado 书源兼容的 iOS 阅读器",
       "localizedDescription": "阅读（果）是 legado-E（阅读Sigma，GPL-3.0）的 iOS 复刻：兼容 legado 书源，书架、分页/滚动阅读、听书、漫画、视频、RSS、替换净化、换源、WebDAV 备份等。\n\n本应用不提供任何内容，需自行导入书源。源码：https://github.com/XIANGYUNTIAN/legado-ios",
-      "iconURL": "https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/icon.png",
+      "iconURL": "https://gh-proxy.com/https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/icon.png",
       "tintColor": "#C8553D",
       "category": "entertainment",
       "screenshots": [],
       "versions": [
+        {
+          "version": "1.0.0",
+          "buildVersion": "36",
+          "date": "2026-12-28T00:42:00Z",
+          "localizedDescription": "本次更新\n- 漫画包导入书名显式类型，修复 Optional 未解包编译错误\n- 注记判定只认阿拉伯数字，修复「张三」「李四」「第一序列」作者被当成注记（Apple 平台正则 \\d 匹配汉字数字）；迁…\n- 发现页 legado-E 分类控件 + 磁盘缓存；制作书源媒体增强\n- 本地书自动识别书名作者、编辑书籍信息；更新页国内镜像线路；简洁中文更新说明\n- 滚动模式听书从视口顶部第一段开始 + 跟读静置 5 秒自动恢复 + 跨章平滑跟读",
+          "downloadURL": "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-36/Legado.ipa",
+          "size": 23038207,
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.0.0",
           "buildVersion": "35",
@@ -47,10 +56,10 @@
         }
       },
       "version": "1.0.0",
-      "versionDate": "2026-12-27T08:48:22Z",
-      "versionDescription": "自 build-34 以来：\n- fix(ui): 书架大标题被 chips 行背景盖住发白（build 35）\n- ci(dist): also publish source-cn.json with gh-proxy.com mirror downloads",
-      "downloadURL": "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-35/Legado.ipa",
-      "size": 22883322
+      "versionDate": "2026-12-28T00:42:00Z",
+      "versionDescription": "本次更新\n- 漫画包导入书名显式类型，修复 Optional 未解包编译错误\n- 注记判定只认阿拉伯数字，修复「张三」「李四」「第一序列」作者被当成注记（Apple 平台正则 \\d 匹配汉字数字）；迁…\n- 发现页 legado-E 分类控件 + 磁盘缓存；制作书源媒体增强\n- 本地书自动识别书名作者、编辑书籍信息；更新页国内镜像线路；简洁中文更新说明\n- 滚动模式听书从视口顶部第一段开始 + 跟读静置 5 秒自动恢复 + 跨章平滑跟读",
+      "downloadURL": "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-36/Legado.ipa",
+      "size": 23038207
     }
   ],
   "news": []
