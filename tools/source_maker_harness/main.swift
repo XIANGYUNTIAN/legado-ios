@@ -166,6 +166,96 @@ do {
     expect(g.notes.contains { $0.contains("p,a,c,k,e,d") }, "VS 混淆脚本说明")
 }
 
+do {
+    // 点击才播放的 DPlayer：嗅探兜底 + 写 webJs 自动点播放
+    var r = vRoutes
+    r["/vodplay/1-1-1.html"] = "play_tap.html"
+    let g = await run("vt", routes: r, keyword: "庆余年", kind: .video, dir: "v")
+    expectEq(g.ruleContent["content"], "@js:baseUrl", "VT 嗅探兜底正文规则")
+    expectEq(g.ruleContent["webJs"], SMMedia.tapToPlayWebJs, "VT 点击播放 webJs")
+    expect(g.notes.contains { $0.contains("需点击") }, "VT 点击播放说明：\(g.notes)")
+}
+do {
+    // 普通嗅探页不写 webJs
+    var r = vRoutes
+    r["/vodplay/1-1-1.html"] = "play_sniff.html"
+    let g = await run("vs2", routes: r, keyword: "庆余年", kind: .video, dir: "v")
+    expect(g.ruleContent["webJs"] == nil, "VS 无播放按钮不写 webJs")
+}
+
+// ---------- 单元：无扩展名 HLS / Content-Type / 自动点击 ----------
+do {
+    func fullMatch(_ pattern: String, _ s: String) -> Bool {
+        guard let rx = try? NSRegularExpression(pattern: "^(?:" + pattern + ")$") else { return false }
+        return rx.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+    }
+    func partial(_ pattern: String, _ s: String) -> Bool {
+        guard let rx = try? NSRegularExpression(pattern: pattern) else { return false }
+        return rx.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+    }
+    let vr = SMMedia.sourceRegex(.video)
+    let ar = SMMedia.sourceRegex(.audio)
+    expect(NSRegularExpression.escapedPattern(for: "x").isEmpty == false && (try? NSRegularExpression(pattern: vr)) != nil, "sourceRegex 可编译")
+    // 应命中（legado 整串 matches + 本 App 部分匹配都成立）
+    for u in ["https://a.com/v/1/index.m3u8", "https://a.com/v/1.mp4?t=9", "https://cdn.a.com/hls/abc123",
+              "https://cdn.a.com/hls/2024/abc/index?sign=1", "https://a.com/m3u8/xyz", "https://a.com/play/index?type=m3u8&id=3",
+              "https://a.com/api/live?format=hls", "https://a.com/vod/88/playlist", "https://a.com/v/master?token=1",
+              "https://a.com/x/chunklist.m3u8"] {
+        expect(fullMatch(vr, u) && partial(vr, u), "视频 sourceRegex 应命中 \(u)")
+    }
+    // 不应命中：网页、脚本、解析器页、图片
+    for u in ["https://a.com/vodplay/1-1-1.html", "https://a.com/static/hls/hls.min.js", "https://jx.a.com/?url=https://c.com/5.m3u8",
+              "https://a.com/upload/poster.jpg", "https://a.com/playlist.html", "https://a.com/hls/style.css"] {
+        expect(!fullMatch(vr, u), "视频 sourceRegex 不应整串命中 \(u)")
+    }
+    expect(fullMatch(ar, "https://a.com/mp3/7/001.mp3") && fullMatch(ar, "https://a.com/hls/ep1") && !fullMatch(ar, "https://a.com/v/1.mp4"), "音频 sourceRegex")
+    // 分级
+    let cls: [(String, Bool, SMMedia.SniffClass)] = [
+        ("https://a.com/1.m3u8", false, .strong), ("https://a.com/hls/abc", false, .strong),
+        ("https://a.com/play/index?type=m3u8", false, .strong), ("https://a.com/vod/playlist", false, .strong),
+        ("https://a.com/hls/seg-001.ts", false, .reject), ("https://a.com/x/init.m4s", false, .reject),
+        ("https://a.com/k/enc.key", false, .reject), ("https://a.com/static/hls.min.js", false, .reject),
+        ("https://a.com/api/getStream?id=9", false, .weak), ("https://a.com/a/1.mp3", false, .weak),
+        ("https://a.com/a/1.mp3", true, .strong), ("https://jx.a.com/?url=https://c.com/5.m3u8", false, .weak),
+        ("/relative/hls/abc", false, .strong), ("https://a.com/hls/index.html", false, .weak),
+    ]
+    for (u, au, want) in cls {
+        let got = SMMedia.classifySniffURL(u, includeAudio: au)
+        expect(got == want, "classifySniffURL(\(u), audio=\(au)) = \(got.rawValue)，期望 \(want.rawValue)")
+    }
+    // Content-Type
+    let ct: [(String, Bool, Bool)] = [
+        ("application/vnd.apple.mpegurl", false, true), ("application/x-mpegURL; charset=utf-8", false, true),
+        ("audio/mpegurl", false, true), ("audio/x-mpegurl", false, true), ("video/mp4", false, true),
+        ("application/dash+xml", false, true), ("video/MP2T", false, false), ("audio/mpeg", false, false),
+        ("audio/mpeg", true, true), ("audio/mp4", true, true), ("text/html", true, false),
+        ("application/octet-stream", true, false), ("", true, false), ("application/json", false, false),
+    ]
+    for (t, au, want) in ct {
+        expect(SMMedia.isMediaContentType(t, includeAudio: au) == want, "isMediaContentType(\(t), audio=\(au)) 应为 \(want)")
+    }
+    // 点击播放识别
+    expect(SMMedia.needsTapToPlay(#"<div class="vjs-big-play-button"></div>"#), "tap: video.js 大按钮")
+    expect(SMMedia.needsTapToPlay(#"<video poster="a.jpg" playsinline></video>"#), "tap: 无 src 的 video")
+    expect(!SMMedia.needsTapToPlay(#"<video src="https://a.com/1.mp4" controls></video>"#), "tap: 有 src 的 video 不算")
+    expect(!SMMedia.needsTapToPlay(#"<video autoplay muted></video>"#), "tap: autoplay 不算")
+    expect(!SMMedia.needsTapToPlay("<div id=\"player\"></div>"), "tap: 普通容器不算")
+    // 无扩展名 HLS 也算静态媒体地址
+    expect(SMMedia.isMediaURL("/hls/abc123", kind: .video) && SMMedia.isMediaURL("https://a.com/p/index?type=m3u8", kind: .video), "isMediaURL 无扩展名 HLS")
+    var a = SMMedia.analyzeMedia(html: #"<video id="v"><source src="/hls/2024/abc" type="application/x-mpegURL"></video>"#, pageURL: "https://x.example.com/play/1.html", kind: .video)
+    expect(a.method == .tag && a.mediaURL == "https://x.example.com/hls/2024/abc", "无扩展名 HLS <source>：\(a)")
+    a = SMMedia.analyzeMedia(html: "<div id=\"player\"></div>", pageURL: "https://x.example.com/play/1.html", kind: .video)
+    expect(a.rules["sourceRegex"] == vr, "嗅探兜底 sourceRegex 为新正则")
+    // webJs / 自动点击脚本基本形态（JS 在 App 内执行，这里只查结构）
+    let js = SMMedia.tapToPlayWebJs
+    expect(js.contains("__lgAutoPlay") && js.contains(".vjs-big-play-button") && js.contains(".dplayer-mobile-play")
+           && js.contains(".art-control-play") && js.contains(".prism-big-play-btn") && js.contains("[class*=\"play\"]")
+           && js.contains("muted = true") && js.hasSuffix("''"), "tapToPlayWebJs 结构")
+    var depth = 0, minDepth = 0
+    for ch in SMMedia.autoPlayCoreJS { if ch == "{" { depth += 1 } else if ch == "}" { depth -= 1; minDepth = min(minDepth, depth) } }
+    expect(depth == 0 && minDepth == 0, "autoPlayCoreJS 花括号配平")
+}
+
 // ---------- 有声 ----------
 let aRoutes = ["/": "home.html", "/search.php": "search.html", "/book/7.html": "book.html", "/play/7_1.html": "play.html"]
 do {

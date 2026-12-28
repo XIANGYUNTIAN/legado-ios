@@ -2,8 +2,8 @@ import SwiftUI
 
 // MARK: - 发现的书籍
 
-struct ExploredBook: Identifiable {
-    let id = UUID()
+struct ExploredBook: Identifiable, Codable {
+    var id = UUID()
     let name: String
     let author: String
     let intro: String
@@ -13,6 +13,11 @@ struct ExploredBook: Identifiable {
     /// 结果来源书源（多源遍历时为每条结果标注出处，方便加入书架时回写 sourceId）
     let sourceId: String
     let sourceName: String
+
+    /// 落盘（发现首页缓存）不存 id，读回时重新生成
+    private enum CodingKeys: String, CodingKey {
+        case name, author, intro, bookUrl, coverUrl, lastChapter, sourceId, sourceName
+    }
 
     init(name: String, author: String, intro: String, bookUrl: String,
          coverUrl: String, lastChapter: String, sourceId: String = "", sourceName: String = "") {
@@ -56,7 +61,7 @@ struct SourceExploreView: View {
                     Button("重试") { load(force: true) }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if kinds.filter(\.isNavigable).isEmpty && didLoad {
+            } else if !ExploreKindParser.hasUsableEntries(kinds) && didLoad {
                 ContentUnavailableView(
                     "该书源没有发现分类",
                     systemImage: "safari",
@@ -65,7 +70,7 @@ struct SourceExploreView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    ExploreKindGrid(source: source, kinds: kinds)
+                    ExploreKindGrid(source: source, kinds: kinds, onRefreshKinds: { load(force: true) })
                         .padding(LGDesign.Spacing.lg)
                 }
                 .background(LGDesign.pageBackground)
@@ -107,14 +112,22 @@ struct SourceExploreView: View {
         }
     }
 
+    /// 先显示缓存（内存 / 磁盘），缓存新鲜就不再请求；陈旧或没有缓存时后台解析后替换
     private func load(force: Bool) {
         guard !isLoading else { return }
-        isLoading = true
         errorMessage = nil
         let source = self.source
+        var needsFetch = true
+        if !force, let hit = ExploreService.cachedKinds(for: source) {
+            kinds = hit.kinds
+            didLoad = true
+            needsFetch = hit.isStale
+        }
+        guard needsFetch else { return }
+        isLoading = true
         Task { @MainActor in
             do {
-                let result = try await ExploreService.kinds(for: source, forceRefresh: force)
+                let result = try await ExploreService.kinds(for: source, forceRefresh: true)
                 kinds = result
             } catch {
                 errorMessage = error.localizedDescription
@@ -138,11 +151,25 @@ struct SourceExploreView: View {
 
 // MARK: - 分类网格
 
-/// 发现分类网格：分组标题（url 为空的条目）独占一行，分类以胶囊标签自适应排列；
-/// style.layout_flexBasisPercent≈1 的分类独占一行。
+/// 发现分类：分组标题（无地址、整行的条目）另起一段；
+/// - 只有普通分类时：胶囊标签自适应网格（style.layout_flexBasisPercent≈1 的独占一行）；
+/// - 写了 style 或有交互控件（legado-E text / button / toggle / select）时：按 FlexboxLayout 语义弹性排布
+///  （flexBasisPercent 占比、flexGrow 分配剩余、wrapBefore 换行、justifySelf 文字对齐）。
+/// 控件值存于 infoMap（按书源持久化），分类地址里的 `{{infoMap['键']}}` 在打开分类时读取。
 struct ExploreKindGrid: View {
     let source: BookSource
     let kinds: [ExploreKind]
+    /// 控件动作调用 java.refreshExplore() 时：父视图重新解析分类
+    var onRefreshKinds: (() -> Void)? = nil
+
+    @StateObject private var controls: ExploreControlsModel
+
+    init(source: BookSource, kinds: [ExploreKind], onRefreshKinds: (() -> Void)? = nil) {
+        self.source = source
+        self.kinds = kinds
+        self.onRefreshKinds = onRefreshKinds
+        _controls = StateObject(wrappedValue: ExploreControlsModel(source: source))
+    }
 
     private enum Block: Identifiable {
         case grid(Int, [ExploreKind])
@@ -157,11 +184,12 @@ struct ExploreKindGrid: View {
     }
 
     private var sections: [ExploreKindSection] { ExploreKindParser.sections(kinds) }
+    private var useFlex: Bool { ExploreKindParser.needsFlexLayout(kinds) }
 
     private func blocks(_ kinds: [ExploreKind]) -> [Block] {
         var result: [Block] = []
         var pending: [ExploreKind] = []
-        for kind in kinds {
+        for kind in kinds where kind.isNavigable {
             if kind.isFullWidth {
                 if !pending.isEmpty {
                     result.append(.grid(pending[0].index, pending))
@@ -187,41 +215,384 @@ struct ExploreKindGrid: View {
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
-                    ForEach(blocks(section.kinds)) { block in
-                        switch block {
-                        case .wide(let kind):
-                            chipLink(kind)
-                        case .grid(_, let items):
-                            LazyVGrid(columns: columns, alignment: .leading, spacing: LGDesign.Spacing.sm) {
-                                ForEach(items) { kind in
-                                    chipLink(kind)
+                    if useFlex {
+                        ExploreFlexLayout(spacing: LGDesign.Spacing.sm, lineSpacing: LGDesign.Spacing.sm) {
+                            ForEach(section.kinds) { kind in
+                                item(kind)
+                                    .layoutValue(key: ExploreFlexStyleKey.self, value: kind.resolvedStyle)
+                            }
+                        }
+                    } else {
+                        ForEach(blocks(section.kinds)) { block in
+                            switch block {
+                            case .wide(let kind):
+                                chipLink(kind)
+                            case .grid(_, let items):
+                                LazyVGrid(columns: columns, alignment: .leading, spacing: LGDesign.Spacing.sm) {
+                                    ForEach(items) { kind in
+                                        chipLink(kind)
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            if let toast = controls.toast {
+                Text(toast)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, LGDesign.Spacing.sm)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(LGDesign.fill))
+                    .transition(.opacity)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(.easeInOut(duration: 0.2), value: controls.toast)
+        .onAppear { controls.onRefresh = onRefreshKinds }
+        .task(id: kinds) { controls.prime(kinds) }
+    }
+
+    // MARK: 条目
+
+    @ViewBuilder
+    private func item(_ kind: ExploreKind) -> some View {
+        switch kind.type {
+        case .url:
+            if kind.isNavigable {
+                chipLink(kind)
+            } else {
+                Text(controls.displayName(kind))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: textAlignment(kind, fallback: .leading))
+                    .padding(.vertical, 7)
+            }
+        case .text:
+            ExploreTextControl(kind: kind, controls: controls)
+        case .button:
+            Button {
+                controls.tapButton(kind)
+            } label: {
+                chipLabel(controls.displayName(kind), kind: kind, accent: true, busy: controls.busy.contains(kind.index))
+            }
+            .buttonStyle(.plain)
+        case .toggle:
+            Button {
+                controls.toggle(kind)
+            } label: {
+                chipLabel(ExploreControlLogic.toggleLabel(value: controls.value(kind), name: controls.displayName(kind),
+                                                          style: kind.resolvedStyle),
+                          kind: kind, accent: false, busy: controls.busy.contains(kind.index))
+            }
+            .buttonStyle(.plain)
+        case .select:
+            Menu {
+                ForEach(Array(kind.options.enumerated()), id: \.offset) { _, option in
+                    Button {
+                        controls.select(kind, option)
+                    } label: {
+                        if option == controls.value(kind) {
+                            Label(option, systemImage: "checkmark")
+                        } else {
+                            Text(option)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(controls.displayName(kind))
+                        .foregroundStyle(.secondary)
+                    Text(controls.value(kind))
+                        .foregroundStyle(Color.primary)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .font(.footnote)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, alignment: textAlignment(kind, fallback: .center))
+                .padding(.horizontal, LGDesign.Spacing.sm)
+                .padding(.vertical, 7)
+                .background(Capsule().fill(LGDesign.fill))
+            }
+        }
+    }
+
+    private func textAlignment(_ kind: ExploreKind, fallback: Alignment) -> Alignment {
+        switch kind.resolvedStyle.justifySelf {
+        case "flex_start", "start", "left": return .leading
+        case "flex_end", "end", "right": return .trailing
+        case "center": return .center
+        default: return fallback
+        }
+    }
+
+    private func chipLabel(_ text: String, kind: ExploreKind, accent: Bool, busy: Bool) -> some View {
+        HStack(spacing: 4) {
+            if busy { ProgressView().controlSize(.mini) }
+            Text(text.isEmpty ? "未命名" : text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .font(.footnote)
+        .frame(maxWidth: .infinity, alignment: textAlignment(kind, fallback: .center))
+        .padding(.horizontal, LGDesign.Spacing.sm)
+        .padding(.vertical, 7)
+        .foregroundStyle(accent ? LGDesign.accent : Color.primary)
+        .background(Capsule().fill(accent ? LGDesign.accent.opacity(0.12) : LGDesign.fill))
+        .contentShape(Capsule())
     }
 
     private func chipLink(_ kind: ExploreKind) -> some View {
         NavigationLink {
-            ExploreBookListView(source: source, kind: kind)
+            ExploreBookListView(source: source, kind: kind, displayTitle: controls.displayName(kind))
         } label: {
-            Text(kind.title.isEmpty ? "未命名" : kind.title)
-                .font(.footnote)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, LGDesign.Spacing.sm)
-                .padding(.vertical, 7)
-                .foregroundStyle(Color.primary)
-                .background(
-                    Capsule().fill(LGDesign.fill)
-                )
+            chipLabel(controls.displayName(kind), kind: kind, accent: false, busy: false)
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// 发现输入框（legado-E type=text）：值实时写入 infoMap[title]，有 action 时防抖 600ms 执行
+private struct ExploreTextControl: View {
+    let kind: ExploreKind
+    @ObservedObject var controls: ExploreControlsModel
+    @State private var text = ""
+    @State private var didLoad = false
+
+    var body: some View {
+        TextField(controls.displayName(kind), text: $text)
+            .font(.footnote)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.done)
+            .multilineTextAlignment(alignment)
+            .padding(.horizontal, LGDesign.Spacing.md)
+            .padding(.vertical, 7)
+            .frame(minWidth: 120, maxWidth: .infinity)
+            .background(Capsule().fill(LGDesign.fill))
+            .onAppear {
+                if !didLoad { text = controls.value(kind); didLoad = true }
+            }
+            .onChange(of: text) { _, newValue in
+                guard didLoad, newValue != controls.value(kind) else { return }
+                controls.setText(kind, newValue)
+            }
+            .onSubmit { controls.submitText(kind) }
+    }
+
+    private var alignment: TextAlignment {
+        switch kind.resolvedStyle.justifySelf {
+        case "center": return .center
+        case "flex_end", "end", "right": return .trailing
+        default: return .leading
+        }
+    }
+}
+
+// MARK: - 控件状态
+
+/// 一个书源发现区的控件状态：infoMap（持久化）、显示名（viewName JS 求值）、动作执行与提示。
+@MainActor
+final class ExploreControlsModel: ObservableObject {
+    let source: BookSource
+    @Published private(set) var infoMap: [String: String]
+    @Published private(set) var names: [Int: String] = [:]
+    @Published var toast: String?
+    @Published private(set) var busy: Set<Int> = []
+    var onRefresh: (() -> Void)?
+
+    private var kinds: [ExploreKind] = []
+    private var debounce: [Int: Task<Void, Never>] = [:]
+    private var toastTask: Task<Void, Never>?
+
+    init(source: BookSource) {
+        self.source = source
+        self.infoMap = ExploreInfoMapStore.shared.get(source.bookSourceUrl)
+    }
+
+    func value(_ kind: ExploreKind) -> String { infoMap[kind.title] ?? "" }
+
+    func displayName(_ kind: ExploreKind) -> String {
+        if let n = names[kind.index], !n.isEmpty { return n }
+        return ExploreControlLogic.literalViewName(kind.viewName) ?? kind.title
+    }
+
+    /// 分类（重新）加载后：读回持久化的值、补默认值、求显示名
+    func prime(_ kinds: [ExploreKind]) {
+        self.kinds = kinds
+        let stored = ExploreInfoMapStore.shared.get(source.bookSourceUrl)
+        let primed = ExploreControlLogic.primedInfoMap(stored, kinds: kinds)
+        if primed != stored { ExploreInfoMapStore.shared.set(primed, for: source.bookSourceUrl) }
+        infoMap = primed
+        refreshNames()
+    }
+
+    private func refreshNames() {
+        let dynamic = kinds.filter { k in
+            guard let v = k.viewName, !v.isEmpty else { return false }
+            return ExploreControlLogic.literalViewName(v) == nil
+        }
+        guard !dynamic.isEmpty else { return }
+        let source = self.source
+        let map = infoMap
+        Task { @MainActor [weak self] in
+            for k in dynamic {
+                let name = await ExploreService.viewName(kind: k, source: source, infoMap: map)
+                guard let self else { return }
+                // legado：求值为空显示 null、出错显示 err；这里出错 / 为空时退回 title，更友好
+                if let name, !name.isEmpty, name != "undefined", name != "null" {
+                    self.names[k.index] = name
+                } else {
+                    self.names.removeValue(forKey: k.index)
+                }
+            }
+        }
+    }
+
+    private func store(_ key: String, _ value: String) {
+        infoMap[key] = value
+        ExploreInfoMapStore.shared.set(infoMap, for: source.bookSourceUrl)
+    }
+
+    func setText(_ kind: ExploreKind, _ text: String) {
+        store(kind.title, text)
+        guard kind.action != nil else { return }
+        debounce[kind.index]?.cancel()
+        debounce[kind.index] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.run(kind)
+        }
+    }
+
+    func submitText(_ kind: ExploreKind) {
+        guard kind.action != nil else { return }
+        debounce[kind.index]?.cancel()
+        Task { @MainActor in await run(kind) }
+    }
+
+    func tapButton(_ kind: ExploreKind) {
+        guard kind.action != nil else {
+            showToast("该按钮没有设置动作")
+            return
+        }
+        Task { @MainActor in await run(kind) }
+    }
+
+    func toggle(_ kind: ExploreKind) {
+        store(kind.title, ExploreControlLogic.nextToggleValue(current: infoMap[kind.title], options: kind.options))
+        if kind.action != nil { Task { @MainActor in await run(kind) } }
+    }
+
+    func select(_ kind: ExploreKind, _ option: String) {
+        guard option != infoMap[kind.title] else { return }
+        store(kind.title, option)
+        if kind.action != nil { Task { @MainActor in await run(kind) } }
+    }
+
+    private func run(_ kind: ExploreKind) async {
+        guard !busy.contains(kind.index) else { return }
+        busy.insert(kind.index)
+        let outcome = await ExploreService.runAction(kind: kind, source: source, infoMap: infoMap)
+        busy.remove(kind.index)
+        infoMap = outcome.infoMap
+        if let err = outcome.error {
+            showToast("「\(displayName(kind))」动作出错：\(err)")
+        } else if let t = outcome.toasts.last, !t.isEmpty {
+            showToast(t)
+        }
+        refreshNames()
+        if outcome.refreshKinds {
+            ExploreService.invalidateKinds(for: source)
+            onRefresh?()
+        }
+    }
+
+    func showToast(_ text: String) {
+        toast = text
+        toastTask?.cancel()
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
+        }
+    }
+}
+
+// MARK: - 弹性布局（legado FlexboxLayout）
+
+struct ExploreFlexStyleKey: LayoutValueKey {
+    static let defaultValue = ExploreFlexStyle.default
+}
+
+/// 按 ExploreFlexEngine 折行：每个子项用 `.layoutValue(key: ExploreFlexStyleKey.self, …)` 声明样式
+struct ExploreFlexLayout: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 8
+
+    private struct Computed {
+        var frames: [ExploreFlexFrame]
+        var lineHeights: [CGFloat]
+        var itemHeights: [CGFloat]
+    }
+
+    private func compute(width: CGFloat, subviews: Subviews) -> Computed {
+        let items = subviews.map { sv -> ExploreFlexItem in
+            let ideal = sv.sizeThatFits(.unspecified).width
+            let w = ideal.isFinite ? max(44, ideal) : width
+            return ExploreFlexItem(intrinsicWidth: Double(w), style: sv[ExploreFlexStyleKey.self])
+        }
+        let frames = ExploreFlexEngine.layout(items, containerWidth: Double(width), spacing: Double(spacing))
+        var itemHeights: [CGFloat] = []
+        var lineHeights: [CGFloat] = []
+        for (i, sv) in subviews.enumerated() {
+            let f = frames[i]
+            let h = sv.sizeThatFits(ProposedViewSize(width: CGFloat(f.width), height: nil)).height
+            itemHeights.append(h)
+            while lineHeights.count <= f.line { lineHeights.append(0) }
+            lineHeights[f.line] = max(lineHeights[f.line], h)
+        }
+        return Computed(frames: frames, lineHeights: lineHeights, itemHeights: itemHeights)
+    }
+
+    private func containerWidth(_ proposal: ProposedViewSize, subviews: Subviews) -> CGFloat {
+        if let w = proposal.width, w.isFinite, w > 0 { return w }
+        // 无宽度约束：按全部放一行的理想宽度
+        let ideal = subviews.reduce(CGFloat(0)) { $0 + $1.sizeThatFits(.unspecified).width } + spacing * CGFloat(max(0, subviews.count - 1))
+        return max(1, ideal)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = containerWidth(proposal, subviews: subviews)
+        guard !subviews.isEmpty else { return CGSize(width: width, height: 0) }
+        let c = compute(width: width, subviews: subviews)
+        let height = c.lineHeights.reduce(0, +) + lineSpacing * CGFloat(max(0, c.lineHeights.count - 1))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let c = compute(width: bounds.width, subviews: subviews)
+        var lineTops: [CGFloat] = []
+        var y = bounds.minY
+        for h in c.lineHeights {
+            lineTops.append(y)
+            y += h + lineSpacing
+        }
+        for (i, sv) in subviews.enumerated() {
+            let f = c.frames[i]
+            let lineH = c.lineHeights[f.line]
+            // 行内垂直居中（legado alignSelf 默认 auto → 拉伸 / 居中，这里统一居中）
+            let top = lineTops[f.line] + (lineH - c.itemHeights[i]) / 2
+            sv.place(at: CGPoint(x: bounds.minX + CGFloat(f.x), y: top),
+                     anchor: .topLeading,
+                     proposal: ProposedViewSize(width: CGFloat(f.width), height: c.itemHeights[i]))
+        }
     }
 }
 
@@ -232,6 +603,8 @@ struct ExploreKindGrid: View {
 struct ExploreBookListView: View {
     let source: BookSource
     let kind: ExploreKind
+    /// 分类显示名（viewName 求值后的），为空用 kind.title
+    var displayTitle: String? = nil
 
     @EnvironmentObject private var bookStore: BookStore
 
@@ -246,6 +619,8 @@ struct ExploreBookListView: View {
     /// 行点按 → 书籍详情
     @State private var detailCandidate: Book?
     @State private var detailIntro: String?
+    /// 正在显示的是磁盘缓存的首页（随后被真实结果替换）
+    @State private var showingCachedFirstPage = false
 
     var body: some View {
         Group {
@@ -279,7 +654,7 @@ struct ExploreBookListView: View {
                 .refreshable { await refresh() }
             }
         }
-        .navigationTitle(kind.title.isEmpty ? source.bookSourceName : kind.title)
+        .navigationTitle((displayTitle ?? kind.title).isEmpty ? source.bookSourceName : (displayTitle ?? kind.title))
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(isPresented: Binding(
             get: { detailCandidate != nil },
@@ -345,6 +720,7 @@ struct ExploreBookListView: View {
     }
 
     private func reset() {
+        showingCachedFirstPage = false
         books = []
         seenKeys = []
         nextPage = 1
@@ -358,9 +734,22 @@ struct ExploreBookListView: View {
         errorMessage = nil
         let page = nextPage
         let source = self.source
+        // 首页先显示 1 天内的缓存，请求回来后整体替换
+        if page == 1, books.isEmpty, let cached = ExploreService.cachedFirstPage(source: source, kindUrl: url) {
+            books = cached
+            showingCachedFirstPage = true
+        }
         Task { @MainActor in
             do {
                 let result = try await ExploreService.books(source: source, kindUrl: url, page: page)
+                if page == 1 {
+                    ExploreService.saveFirstPage(result, source: source, kindUrl: url)
+                    if showingCachedFirstPage {
+                        books = []
+                        seenKeys = []
+                        showingCachedFirstPage = false
+                    }
+                }
                 var added = 0
                 var newKeys = seenKeys
                 var appended: [ExploredBook] = []
@@ -378,7 +767,12 @@ struct ExploreBookListView: View {
                 hasMore = added > 0 && ExploreService.supportsPaging(url)
             } catch {
                 errorMessage = error.localizedDescription
-                if books.isEmpty { hasMore = false }
+                if showingCachedFirstPage {
+                    // 刷新失败：保留缓存内容，底部显示错误与「重试」（重试成功后整体替换）
+                    errorMessage = "当前为缓存内容，刷新失败：\(error.localizedDescription)"
+                } else if books.isEmpty {
+                    hasMore = false
+                }
             }
             isLoading = false
         }

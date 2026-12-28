@@ -5,7 +5,8 @@ import SwiftUI
 // 对齐 legado 的发现页：列出所有「启用 + 允许发现 + 写了 exploreUrl + 有书籍列表规则」的书源，
 // 点书源卡片展开分类标签（legado ExploreKind），点分类进入分页书籍列表。
 // exploreUrl 支持 `分类::地址`（多行 / && 分隔）、JSON 数组、@js: / <js> 脚本三种写法，
-// 分类解析在后台线程执行并按书源缓存在内存中（ExploreService）。
+// 分类解析在后台线程执行；JS 型分类按书源落盘缓存 1 天（先显示缓存再刷新，书源修改即失效）。
+// legado-E 交互控件（text / button / toggle / select）与 style 弹性布局见 ExploreKindGrid。
 //
 // 顶部筛选按内容大类（BookSource.contentCategory）：全部 / 小说 / 漫画 / 有声 / 影视 / 成人 / 其他，
 // 只显示至少有 1 个书源的类别并带数量；每行仍显示书源原始分组名。上次选择的类别持久化。
@@ -226,8 +227,8 @@ struct DiscoverView: View {
                     .font(.footnote)
             }
         } else if let kinds = kindsBySource[id] {
-            if kinds.contains(where: \.isNavigable) {
-                ExploreKindGrid(source: source, kinds: kinds)
+            if ExploreKindParser.hasUsableEntries(kinds) {
+                ExploreKindGrid(source: source, kinds: kinds, onRefreshKinds: { loadKinds(source, force: true) })
             } else {
                 Text("没有解析出可用的分类")
                     .font(.caption)
@@ -263,14 +264,19 @@ struct DiscoverView: View {
         }
     }
 
+    /// 先显示缓存（内存 / 磁盘，JS 分类落盘 1 天新鲜），缓存陈旧或没有时再后台解析替换
     private func loadKinds(_ source: BookSource, force: Bool) {
         let id = source.bookSourceUrl
         guard !loadingSources.contains(id) else { return }
-        loadingSources.insert(id)
         kindErrors[id] = nil
+        if !force, let hit = ExploreService.cachedKinds(for: source) {
+            kindsBySource[id] = hit.kinds
+            if !hit.isStale { return }
+        }
+        loadingSources.insert(id)
         Task { @MainActor in
             do {
-                let kinds = try await ExploreService.kinds(for: source, forceRefresh: force)
+                let kinds = try await ExploreService.kinds(for: source, forceRefresh: true)
                 kindsBySource[id] = kinds
             } catch {
                 kindErrors[id] = error.localizedDescription

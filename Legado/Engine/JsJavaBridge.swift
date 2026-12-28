@@ -238,6 +238,8 @@ private final class ResultBox<T> {
     // UI
     func toast(_ message: String)
     func longToast(_ message: String)
+    /// legado-E 发现控件：动作执行完后重新解析发现分类
+    func refreshExplore()
     func startBrowserAwait(_ url: String, _ title: String) -> String
     /// legado `java.startBrowser(url,title)`：立即把地址交给外部浏览器播放，不阻塞。
     /// 影视类书源不把播放地址写进 ruleContent 返回值，而是靠这个副作用传出。
@@ -289,6 +291,8 @@ private final class ResultBox<T> {
 
     /// toast 回调（UI 层注入）
     var toastHandler: ((String) -> Void)?
+    /// java.refreshExplore() 被调用过（发现控件动作读取后清零）
+    var exploreRefreshRequested = false
 
     private var sourceProxy: JsSource?
     private var bookProxy: JsBook?
@@ -621,6 +625,10 @@ private final class ResultBox<T> {
     func toast(_ message: String) {
         print("[js-toast] \(message)")
         toastHandler?(message)
+    }
+
+    func refreshExplore() {
+        exploreRefreshRequested = true
     }
 
     func longToast(_ message: String) {
