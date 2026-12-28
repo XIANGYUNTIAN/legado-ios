@@ -14,6 +14,8 @@ struct AudioPlayerView: View {
     @State private var loadError: String?
     @State private var showEpisodes = false
     @State private var scrub: Double?
+    @State private var showCustomSleep = false
+    @State private var customSleepText = ""
 
     private var current: AudioEpisode? { episodes[safe: session.index] }
 
@@ -274,14 +276,28 @@ struct AudioPlayerView: View {
             Button("关闭定时") { session.cancelSleep() }
             Button("本集播完停止") { session.setSleepAtEpisodeEnd(true) }
             Divider()
-            ForEach([15, 30, 45, 60, 90], id: \.self) { minutes in
+            ForEach(ListeningSleepPolicy.presets, id: \.self) { minutes in
                 Button("\(minutes) 分钟后停止") { session.setSleep(minutes: minutes) }
             }
+            Button("自定义…") { showCustomSleep = true }
         } label: {
             Image(systemName: session.sleepDeadline != nil || session.sleepAtEpisodeEnd
                   ? "moon.zzz.fill" : "moon.zzz")
         }
         .accessibilityLabel("定时停止")
+        .alert("自定义定时停止", isPresented: $showCustomSleep) {
+            TextField("分钟，如 45 / 1.5小时", text: $customSleepText)
+                .keyboardType(.numbersAndPunctuation)
+            Button("开始") {
+                if let m = ListeningSleepPolicy.parseCustomMinutes(customSleepText) {
+                    session.setSleep(minutes: m)
+                }
+                customSleepText = ""
+            }
+            Button("取消", role: .cancel) { customSleepText = "" }
+        } message: {
+            Text("输入 1–\(ListeningSleepPolicy.maxCustomMinutes) 分钟")
+        }
     }
 
     private var episodeList: some View {

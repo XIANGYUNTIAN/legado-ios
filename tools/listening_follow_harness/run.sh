@@ -5,5 +5,5 @@ set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$H/../.." && pwd)
 OUT=${TMPDIR:-/tmp}/listening_follow_harness
-swiftc -swift-version 5 "$ROOT/Legado/Services/ListeningFollowPolicy.swift" "$H/main.swift" -o "$OUT"
+swiftc -swift-version 5 ${SWIFTC_EXTRA:-} "$ROOT/Legado/Services/ListeningFollowPolicy.swift" "$ROOT/Legado/Services/ListeningSleepPolicy.swift" "$H/main.swift" -o "$OUT"
 "$OUT"

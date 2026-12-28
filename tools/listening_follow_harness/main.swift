@@ -169,5 +169,59 @@ do {
     check(ScrollListeningPosition.startParagraph(offsets: [], lengths: [], firstBody: 0, startOffset: 5) == nil, "no paragraphs -> nil")
 }
 
+// MARK: 长段（高于视口）按朗读句跟随
+do {
+    typealias S = ScrollListeningPosition
+    check(!S.isTallParagraph(height: 800, viewportHeight: 900), "short paragraph not tall")
+    check(S.isTallParagraph(height: 2700, viewportHeight: 900), "3x viewport is tall")
+    check(S.tallParagraphAnchor(minY: 0, height: 800, viewportTop: 0, viewportHeight: 900, ratio: 0.9) == nil,
+          "non-tall -> nil (caller keeps paragraph-head logic)")
+    // 段 0...2700，视口 0...900：读到 10%（y=270 在 [135, 630]）不滚
+    check(S.tallParagraphAnchor(minY: 0, height: 2700, viewportTop: 0, viewportHeight: 900, ratio: 0.1) == nil,
+          "speaking line inside band -> stay")
+    // 读到 50%（y=1350 已出屏）→ 滚，使 y 落在新视口 30%
+    if let a = S.tallParagraphAnchor(minY: 0, height: 2700, viewportTop: 0, viewportHeight: 900, ratio: 0.5) {
+        let newTop = 0 + a * (2700 - 900)
+        let y = S.speakingY(minY: 0, height: 2700, ratio: 0.5)
+        check(abs((y - newTop) / 900 - 0.3) < 0.0001, "after scroll speaking line sits at 30% of viewport")
+    } else { check(false, "ratio 0.5 should scroll") }
+    // 段首（ratio 0）且段首在视口上方：anchor 夹到 0（段首贴顶）
+    check(S.tallParagraphAnchor(minY: 1000, height: 2700, viewportTop: 1500, viewportHeight: 900, ratio: 0) == 0,
+          "paragraph head above viewport -> anchor 0")
+    // 段尾（ratio 1）：anchor 夹到 1（段尾贴底）
+    check(S.tallParagraphAnchor(minY: 0, height: 2700, viewportTop: 0, viewportHeight: 900, ratio: 1) == 1,
+          "paragraph tail -> anchor 1")
+    check(S.speakingY(minY: 100, height: 1000, ratio: 2) == 1100, "ratio clamped")
+}
+
+// MARK: 定时停止
+do {
+    typealias L = ListeningSleepPolicy
+    check(L.presets == [15, 30, 60, 90], "sleep presets")
+    check(L.parseCustomMinutes("45") == 45, "custom 45")
+    check(L.parseCustomMinutes(" 20分钟 ") == 20, "custom 20分钟")
+    check(L.parseCustomMinutes("1.5小时") == 90, "custom 1.5小时")
+    check(L.parseCustomMinutes("1小时30分") == 90, "custom 1小时30分")
+    check(L.parseCustomMinutes("2h") == 120, "custom 2h")
+    check(L.parseCustomMinutes("1hr") == 60, "custom 1hr")
+    check(L.parseCustomMinutes("0") == nil, "custom 0 rejected")
+    check(L.parseCustomMinutes("601") == nil, "custom > 600 rejected")
+    check(L.parseCustomMinutes("abc") == nil, "custom garbage rejected")
+    check(L.parseCustomMinutes("三十") == nil, "chinese numerals not parsed")
+    check(L.volume(remaining: nil) == 1, "no timer full volume")
+    check(L.volume(remaining: 120) == 1, "far from deadline full volume")
+    check(abs(L.volume(remaining: 22.5) - 0.5) < 0.001, "half window half volume")
+    check(L.volume(remaining: 1) == L.minVolume, "floor volume")
+    check(L.crossedSentenceEnd(text: "他说。然后走了", from: 0, to: 3), "sentence end crossed")
+    check(!L.crossedSentenceEnd(text: "他说。然后走了", from: 3, to: 6), "no sentence end in range")
+    check(!L.crossedSentenceEnd(text: "短", from: 5, to: 9), "out of range safe")
+    check(L.shortRemaining(61) == "2 分钟", "remaining rounds up minutes")
+    check(L.shortRemaining(59.2) == "60 秒", "remaining seconds")
+    check(L.lockScreenNote(deadlineRemaining: nil, pausedRemaining: nil, atChapterEnd: true) == "本章结束停止", "lock note chapter end")
+    check(L.lockScreenNote(deadlineRemaining: 600, pausedRemaining: nil, atChapterEnd: false) == "10 分钟后停止", "lock note deadline")
+    check(L.lockScreenNote(deadlineRemaining: nil, pausedRemaining: 90, atChapterEnd: false) == "定时剩 2 分钟（已暂停）", "lock note paused")
+    check(L.lockScreenNote(deadlineRemaining: nil, pausedRemaining: nil, atChapterEnd: false) == nil, "lock note none")
+}
+
 if failures > 0 { print("\(failures) failure(s)"); exit(1) }
 print("all listening follow checks passed")

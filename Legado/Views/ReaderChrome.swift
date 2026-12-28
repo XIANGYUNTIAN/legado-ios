@@ -414,7 +414,7 @@ struct SpeechOptionsMenuContent: View {
     @ObservedObject var tts: SpeechController
 
     static let rates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
-    static let timers: [Int] = [15, 30, 45, 60, 90]
+    static let timers: [Int] = ListeningSleepPolicy.presets
 
     var body: some View {
         Section("语速") {
@@ -456,6 +456,16 @@ struct SpeechOptionsMenuContent: View {
             ForEach(Self.timers, id: \.self) { minutes in
                 Button("\(minutes) 分钟") { tts.setSleepTimer(minutes: minutes) }
             }
+            Button {
+                tts.setSleepAtChapterEnd()
+            } label: {
+                if tts.sleepAtChapterEnd {
+                    Label("本章结束停止", systemImage: "checkmark")
+                } else {
+                    Text("本章结束停止")
+                }
+            }
+            Button("自定义…") { tts.customSleepPromptShown = true }
             if tts.hasSleepTimer {
                 Button("取消定时", role: .destructive) { tts.setSleepTimer(minutes: nil) }
             }
@@ -474,5 +484,27 @@ struct SpeechOptionsMenuContent: View {
         default: quality = ""
         }
         return "\(voice.name) \(voice.language)\(quality)"
+    }
+}
+
+/// 听书「自定义定时」输入框：挂在阅读页根视图上，菜单里点「自定义…」弹出（Menu 里无法直接弹 alert）
+struct SpeechCustomSleepAlert: ViewModifier {
+    @ObservedObject var tts: SpeechController
+    @State private var text = ""
+
+    func body(content: Content) -> some View {
+        content.alert("自定义定时停止", isPresented: $tts.customSleepPromptShown) {
+            TextField("分钟，如 45 / 1.5小时", text: $text)
+                .keyboardType(.numbersAndPunctuation)
+            Button("开始") {
+                if let m = ListeningSleepPolicy.parseCustomMinutes(text) {
+                    tts.setSleepTimer(minutes: m)
+                }
+                text = ""
+            }
+            Button("取消", role: .cancel) { text = "" }
+        } message: {
+            Text("输入 1–\(ListeningSleepPolicy.maxCustomMinutes) 分钟，到点读完当前句后暂停")
+        }
     }
 }

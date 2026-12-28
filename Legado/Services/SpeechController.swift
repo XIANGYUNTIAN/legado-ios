@@ -32,8 +32,12 @@ final class SpeechController: NSObject, ObservableObject {
     /// 定时停止在暂停期间冻结的剩余秒数（暂停时倒计时同步暂停，恢复播放后按剩余时间继续；
     /// 与 sleepDeadline 互斥：运行中只有 deadline，暂停中只有 remaining）
     @Published private(set) var sleepPausedRemaining: TimeInterval?
-    /// 是否设置了定时停止（运行中或暂停中）
-    var hasSleepTimer: Bool { sleepDeadline != nil || sleepPausedRemaining != nil }
+    /// 「本章结束停止」：读完当前章最后一段即暂停（与按时长定时互斥）
+    @Published private(set) var sleepAtChapterEnd = false
+    /// 是否设置了定时停止（运行中或暂停中，或本章结束停止）
+    var hasSleepTimer: Bool { sleepDeadline != nil || sleepPausedRemaining != nil || sleepAtChapterEnd }
+    /// 「自定义定时」输入框（菜单里点「自定义…」后由宿主视图弹出）
+    @Published var customSleepPromptShown = false
 
     /// 段内朗读进度（章内 UTF-16 偏移）。不走 @Published：按约 40 字节流发布，
     /// 阅读器用 onReceive 跟页，不触发整页重算。
@@ -69,6 +73,14 @@ final class SpeechController: NSObject, ObservableObject {
 
     private let synthesizer = AVSpeechSynthesizer()
     private var sleepTimer: Timer?
+    /// 定时进行中每 30 秒刷新一次锁屏信息（剩余时间）
+    private var sleepTicker: Timer?
+    /// 到点后等句末再暂停（最多 windDownLimit 秒）
+    private var sleepWindingDown = false
+    private var windDownTimer: Timer?
+    private var windDownFromLocation = 0
+    /// 「本章结束停止」停在章尾：恢复播放时直接进下一章
+    private var resumeAtNextChapter = false
     /// 章节加载代号：加载期间切章 / 停止后，过期的加载结果被丢弃
     private var loadToken = 0
     /// 用户的播放意图：暂停置 false。章节加载完成后只有为 true 才开读（#11）
@@ -158,6 +170,8 @@ final class SpeechController: NSObject, ObservableObject {
 
     func pause() {
         guard isActive, wantsPlaying || isPlaying else { return }
+        // 到点后等句末期间用户自己按了暂停：定时就此结束，恢复后不再被补一刀
+        if sleepWindingDown { cancelSleepTimer() }
         wantsPlaying = false
         if synthesizer.isSpeaking && !synthesizer.isPaused {
             synthesizer.pauseSpeaking(at: .word)
@@ -186,6 +200,11 @@ final class SpeechController: NSObject, ObservableObject {
             // 章节还在加载：只记录意图，加载完成后开读
             isPlaying = true
             resumeSleepCountdown()
+        } else if resumeAtNextChapter {
+            // 「本章结束停止」停在章尾：接着读下一章
+            resumeAtNextChapter = false
+            isPlaying = true
+            nextChapter()
         } else {
             // 加载期间暂停过（保留了段内起读点）或段尾间隙暂停：从记录的位置接着读
             speakCurrent(from: utteranceBase + spokenLocation)
@@ -244,6 +263,7 @@ final class SpeechController: NSObject, ObservableObject {
     /// 暂停状态下设置：只记录时长，恢复播放时才开始倒计时。
     func setSleepTimer(minutes: Int?) {
         cancelSleepTimer()
+        defer { updateNowPlaying() }
         guard let minutes, minutes > 0 else { return }
         let interval = TimeInterval(minutes * 60)
         if isActive && !isPlaying {
@@ -251,6 +271,13 @@ final class SpeechController: NSObject, ObservableObject {
         } else {
             scheduleSleepTimer(after: interval)
         }
+    }
+
+    /// 本章结束停止：读完当前章最后一段暂停（手动切章不触发；跨章后自动作用于新的当前章）
+    func setSleepAtChapterEnd() {
+        cancelSleepTimer()
+        sleepAtChapterEnd = true
+        updateNowPlaying()
     }
 
     private func scheduleSleepTimer(after interval: TimeInterval) {
@@ -261,6 +288,16 @@ final class SpeechController: NSObject, ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         sleepTimer = timer
+        startSleepTicker()
+    }
+
+    private func startSleepTicker() {
+        sleepTicker?.invalidate()
+        let ticker = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.updateNowPlaying() }
+        }
+        RunLoop.main.add(ticker, forMode: .common)
+        sleepTicker = ticker
     }
 
     /// 暂停：记录剩余时间并停掉 Timer（倒计时冻结）
@@ -268,6 +305,8 @@ final class SpeechController: NSObject, ObservableObject {
         guard let deadline = sleepDeadline else { return }
         sleepTimer?.invalidate()
         sleepTimer = nil
+        sleepTicker?.invalidate()
+        sleepTicker = nil
         sleepDeadline = nil
         sleepPausedRemaining = max(0, deadline.timeIntervalSinceNow)
     }
@@ -277,7 +316,8 @@ final class SpeechController: NSObject, ObservableObject {
         guard let remaining = sleepPausedRemaining else { return }
         sleepPausedRemaining = nil
         if remaining <= 0.5 {
-            stop()
+            // 暂停时已到点、用户又主动点了播放：定时作废，按用户意愿继续读
+            updateNowPlaying()
         } else {
             scheduleSleepTimer(after: remaining)
         }
@@ -288,7 +328,7 @@ final class SpeechController: NSObject, ObservableObject {
     private func sleepTimerFired() {
         guard let deadline = sleepDeadline else { return }
         if deadline.timeIntervalSinceNow <= 0.5 {
-            stop()
+            beginSleepWindDown()
         } else {
             // Timer 提前触发（极少见）：按剩余时间补一次
             scheduleSleepTimer(after: deadline.timeIntervalSinceNow)
@@ -298,12 +338,49 @@ final class SpeechController: NSObject, ObservableObject {
     private func cancelSleepTimer() {
         sleepTimer?.invalidate()
         sleepTimer = nil
+        sleepTicker?.invalidate()
+        sleepTicker = nil
+        windDownTimer?.invalidate()
+        windDownTimer = nil
+        sleepWindingDown = false
         if sleepDeadline != nil { sleepDeadline = nil }
         if sleepPausedRemaining != nil { sleepPausedRemaining = nil }
+        if sleepAtChapterEnd { sleepAtChapterEnd = false }
+    }
+
+    /// 到点：不在半个字上掐断——读到句末（或本段读完）再暂停，最多再等 windDownLimit 秒
+    private func beginSleepWindDown() {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepDeadline = nil
+        guard isPlaying, currentUtterance != nil else {
+            finishSleep()
+            return
+        }
+        sleepWindingDown = true
+        windDownFromLocation = spokenLocation
+        windDownTimer?.invalidate()
+        let t = Timer(timeInterval: ListeningSleepPolicy.windDownLimit, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.finishSleep() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        windDownTimer = t
+    }
+
+    /// 定时结束：清掉定时并暂停（保留朗读位置，醒来点播放接着读；锁屏显示已暂停）
+    private func finishSleep(atSentenceStart: Bool = false) {
+        cancelSleepTimer()
+        // 句末触发时下一句刚要开口：立即暂停，恢复时从这句句首接着读
+        if atSentenceStart, synthesizer.isSpeaking, !synthesizer.isPaused {
+            synthesizer.pauseSpeaking(at: .immediate)
+        }
+        if isActive { pause() }
+        updateNowPlaying()
     }
 
     private func loadChapter(_ index: Int, paragraph: Int) {
         loadToken += 1
+        resumeAtNextChapter = false
         currentUtterance = nil
         synthesizer.stopSpeaking(at: .immediate)
         chapterIndex = index
@@ -389,6 +466,7 @@ final class SpeechController: NSObject, ObservableObject {
         let text = aligned > 0 ? paragraph.substring(from: aligned) : paragraphs[paragraphIndex]
 
         wantsPlaying = true
+        resumeAtNextChapter = false
         currentUtterance = nil
         synthesizer.stopSpeaking(at: .immediate)
         let utterance = AVSpeechUtterance(string: text)
@@ -400,6 +478,8 @@ final class SpeechController: NSObject, ObservableObject {
             utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
         }
         utterance.postUtteranceDelay = 0.05
+        // 定时快到点：新起的每段逐步调低音量（渐弱入睡）
+        utterance.volume = ListeningSleepPolicy.volume(remaining: sleepDeadline?.timeIntervalSinceNow)
         utteranceBase = aligned
         spokenLocation = 0
         lastPublishedOffset = speakingOffset
@@ -421,6 +501,21 @@ final class SpeechController: NSObject, ObservableObject {
         guard let current = currentUtterance, current === ref.utterance else { return }
         currentUtterance = nil
         guard isActive else { return }
+        if wantsPlaying, sleepWindingDown || (sleepAtChapterEnd && paragraphIndex + 1 >= paragraphs.count) {
+            // 定时到点后本段读完 / 本章最后一段读完：停在下一段段首（恢复时从下一段读）
+            if paragraphIndex + 1 < paragraphs.count {
+                paragraphIndex += 1
+                utteranceBase = 0
+                spokenLocation = 0
+            } else {
+                resumeAtNextChapter = chapterIndex + 1 < chapterCount
+            }
+            wantsPlaying = false
+            isPlaying = false
+            cancelSleepTimer()
+            updateNowPlaying()
+            return
+        }
         if wantsPlaying {
             nextParagraph()
         } else if paragraphIndex + 1 < paragraphs.count {
@@ -433,6 +528,12 @@ final class SpeechController: NSObject, ObservableObject {
 
     fileprivate func willSpeak(_ ref: UtteranceRef, location: Int) {
         guard let current = currentUtterance, current === ref.utterance else { return }
+        if sleepWindingDown,
+           ListeningSleepPolicy.crossedSentenceEnd(text: current.speechString, from: windDownFromLocation, to: location) {
+            spokenLocation = location
+            finishSleep(atSentenceStart: true)
+            return
+        }
         spokenLocation = location
         let offset = speakingOffset
         if abs(offset - lastPublishedOffset) >= Self.followStride {
@@ -517,10 +618,18 @@ final class SpeechController: NSObject, ObservableObject {
 
     private func updateNowPlaying() {
         guard isActive else { return }
+        // 锁屏 / 控制中心：书名后附定时状态（剩余时间 / 本章结束停止）
+        var artistLine = bookTitle
+        if let note = ListeningSleepPolicy.lockScreenNote(
+            deadlineRemaining: sleepDeadline?.timeIntervalSinceNow,
+            pausedRemaining: sleepPausedRemaining,
+            atChapterEnd: sleepAtChapterEnd) {
+            artistLine = bookTitle.isEmpty ? "⏾ \(note)" : "\(bookTitle) · ⏾ \(note)"
+        }
         // 不再把「段数」冒充秒数填进时长 / 已播放时间；用章节序号表示进度
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: chapterTitle(chapterIndex),
-            MPMediaItemPropertyArtist: bookTitle,
+            MPMediaItemPropertyArtist: artistLine,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
         if chapterCount > 0 {

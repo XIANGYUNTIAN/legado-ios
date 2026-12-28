@@ -28,6 +28,9 @@ struct SpeechPlayerBar: View {
                     Label(Self.format(remaining), systemImage: "moon.zzz")
                         .labelStyle(.titleAndIcon)
                         .monospacedDigit()
+                } else if tts.sleepAtChapterEnd {
+                    Label("本章结束停", systemImage: "moon.zzz")
+                        .labelStyle(.titleAndIcon)
                 }
                 if !tts.paragraphs.isEmpty {
                     Text("\(tts.paragraphIndex + 1)/\(tts.paragraphs.count)")

@@ -83,6 +83,13 @@ struct ListeningMiniBar: View {
             Text(failure)
         } else if speech.isLoading {
             Text("正在加载 · \(speech.chapterTitle(speech.chapterIndex))")
+        } else if let deadline = speech.sleepDeadline {
+            // 定时进行中：章名后附剩余时间（每 30 秒刷新一次即可）
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                Text("\(speech.chapterTitle(speech.chapterIndex)) · ⏾ \(ListeningSleepPolicy.shortRemaining(deadline.timeIntervalSince(context.date)))")
+            }
+        } else if speech.sleepAtChapterEnd {
+            Text("\(speech.chapterTitle(speech.chapterIndex)) · ⏾ 本章结束停")
         } else {
             Text(speech.chapterTitle(speech.chapterIndex))
         }
