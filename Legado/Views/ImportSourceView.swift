@@ -8,6 +8,13 @@ struct ImportSourceView: View {
     @State private var importedCount = 0
     @State private var isLoading = false
     @State private var messageColor: Color = .red
+    @State private var showScan = false
+    /// 从书架空状态进来时一并给出「本地文件 / 扫码」（书源管理页这两个入口已在顶部操作行，不重复）
+    private let extraMethods: Bool
+
+    init(extraMethods: Bool = false) {
+        self.extraMethods = extraMethods
+    }
 
     var body: some View {
         NavigationStack {
@@ -20,6 +27,27 @@ struct ImportSourceView: View {
                             .stroke(.quaternary)
                     )
                     .padding(.horizontal)
+
+                if extraMethods {
+                    HStack(spacing: 12) {
+                        Button {
+                            DocumentImporter.present(
+                                onPick: { url in Task { await importFile(url) } },
+                                onCancel: { }
+                            )
+                        } label: {
+                            Label("从文件导入", systemImage: "folder").frame(maxWidth: .infinity)
+                        }
+                        Button {
+                            showScan = true
+                        } label: {
+                            Label("扫码导入", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .padding(.horizontal)
+                    .disabled(isLoading)
+                }
 
                 if let message = message {
                     Text(message)
@@ -47,6 +75,10 @@ struct ImportSourceView: View {
                 Spacer()
             }
             .padding(.top)
+            .sheet(isPresented: $showScan) {
+                QRSourceScanSheet()
+                    .environmentObject(store)
+            }
             .navigationTitle("导入书源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -54,6 +86,22 @@ struct ImportSourceView: View {
                     Button("关闭") { dismiss() }
                 }
             }
+        }
+    }
+
+    @MainActor
+    private func importFile(_ url: URL) async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let text = try SourceFileText.read(from: url)
+            let count = try await store.importSources(from: text)
+            importedCount = count
+            messageColor = count > 0 ? .green : .red
+            message = count > 0 ? "成功导入 \(count) 个书源" : "未解析到有效书源（请确认是 legado 格式书源 JSON）"
+        } catch {
+            messageColor = .red
+            message = "导入失败：\(error.localizedDescription)"
         }
     }
 

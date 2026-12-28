@@ -25,6 +25,8 @@ struct DiscoverView: View {
     @State private var kindErrors: [String: String] = [:]
     /// 右上 🔍：搜书（与书架同一个 BookSearchView）
     @State private var showSearch = false
+    @State private var showSourceImport = false
+    @State private var showSourceMaker = false
 
     /// 可发现的书源
     private var exploreSources: [BookSource] {
@@ -114,14 +116,36 @@ struct DiscoverView: View {
         .sheet(isPresented: $showSearch) {
             BookSearchView()
         }
+        .sheet(isPresented: $showSourceImport) {
+            ImportSourceView(extraMethods: true)
+                .environmentObject(sourceStore)
+        }
+        .sheet(isPresented: $showSourceMaker) {
+            SourceMakerView()
+                .environmentObject(sourceStore)
+        }
         .overlay {
             if exploreSources.isEmpty {
-                ContentUnavailableView(
-                    "暂无可发现的书源",
-                    systemImage: "safari",
-                    description: Text("导入带发现规则（exploreUrl）的书源后，会在这里集中展示。可在「我的 › 导入书源」添加。")
-                )
-                .allowsHitTesting(false)
+                ContentUnavailableView {
+                    Label("暂无可发现的书源", systemImage: "safari")
+                } description: {
+                    Text("导入带发现规则（exploreUrl）的书源后，会在这里集中展示")
+                } actions: {
+                    HStack(spacing: 12) {
+                        Button {
+                            showSourceImport = true
+                        } label: {
+                            Label("导入书源", systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button {
+                            showSourceMaker = true
+                        } label: {
+                            Label("制作书源", systemImage: "wand.and.stars")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
             } else if filtered.isEmpty {
                 ContentUnavailableView.search(text: query)
                     .allowsHitTesting(false)

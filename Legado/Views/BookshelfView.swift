@@ -26,6 +26,9 @@ struct BookshelfView: View {
     // 搜索 / URL 添加
     @State private var showURLSheet = false
     @State private var showSearch = false
+    // 空书架引导：导入书源 / 制作书源
+    @State private var showSourceImport = false
+    @State private var showSourceMaker = false
 
     // 提示
     @State private var message: String?
@@ -86,13 +89,19 @@ struct BookshelfView: View {
                             Text(selection.count == visibleBooks.count && !visibleBooks.isEmpty ? "取消全选" : "全选")
                         }
                     } else {
-                        // 书架右上只留 🔍 + ⋯（参考小浣熊）；低频动作全部收进 ⋯
+                        // 书架右上：🔍 搜书 + 导入本地书（高频，直接露出）+ ⋯（URL 添加 / 布局 / 批量 / 分组 / 检查更新）
                         Button {
                             showSearch = true
                         } label: {
                             Image(systemName: "magnifyingglass")
                         }
                         .accessibilityLabel("搜索书籍")
+                        Button {
+                            presentLocalImport()
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                        }
+                        .accessibilityLabel("导入本地书")
                         moreMenu
                     }
                 }
@@ -161,6 +170,14 @@ struct BookshelfView: View {
                 showMsg = true
             }
         }
+        .sheet(isPresented: $showSourceImport) {
+            ImportSourceView(extraMethods: true)
+                .environmentObject(sourceStore)
+        }
+        .sheet(isPresented: $showSourceMaker) {
+            SourceMakerView()
+                .environmentObject(sourceStore)
+        }
         .sheet(isPresented: $showSearch) {
             BookSearchView()
         }
@@ -195,6 +212,7 @@ struct BookshelfView: View {
         }
         .onAppear {
             CoverAutoFetcher.shared.attach(bookStore: bookStore, sourceStore: sourceStore)
+            LocalMetaVerifier.shared.attach(bookStore: bookStore, sourceStore: sourceStore)
             CoverAutoFetcher.shared.trigger(.shelfAppear)
         }
         .sheet(item: $switchingBook) { target in
@@ -219,12 +237,7 @@ struct BookshelfView: View {
         }
         .overlay {
             if bookStore.books.isEmpty {
-                ContentUnavailableView(
-                    "书架还是空的",
-                    systemImage: "books.vertical",
-                    description: Text("右上角 🔍 按书源搜书；⋯ 里可本地导入 / URL 添加书籍")
-                )
-                .allowsHitTesting(false)
+                emptyShelfGuide
             } else if visibleBooks.isEmpty {
                 ContentUnavailableView(
                     "「\(filterTitle(currentFilter))」里没有书",
@@ -344,19 +357,65 @@ struct BookshelfView: View {
         showReader = true
     }
 
+    // MARK: - 空书架引导（首次启动 / 清空书架）
+
+    /// 没有书源：导入书源 / 制作书源 / 导入本地书；有书源没书：搜索 / 导入本地书
+    private var emptyShelfGuide: some View {
+        let noSources = sourceStore.sources.isEmpty
+        return ContentUnavailableView {
+            Label(noSources ? "先添加书源，或导入本地书" : "书架还是空的",
+                  systemImage: noSources ? "books.vertical" : "books.vertical")
+        } description: {
+            Text(noSources
+                 ? "书源决定能搜到哪些网络书；手头有 TXT / EPUB 等文件可直接导入"
+                 : "按书源搜书加入书架，或导入手机里的 TXT / EPUB / PDF 等文件")
+        } actions: {
+            VStack(spacing: 10) {
+                if noSources {
+                    guideButton("导入书源", icon: "square.and.arrow.down.on.square", prominent: true) {
+                        showSourceImport = true
+                    }
+                    guideButton("制作书源", icon: "wand.and.stars") { showSourceMaker = true }
+                } else {
+                    guideButton("搜索书籍", icon: "magnifyingglass", prominent: true) { showSearch = true }
+                }
+                guideButton("导入本地书", icon: "doc.badge.plus") { presentLocalImport() }
+            }
+            .frame(maxWidth: 260)
+        }
+    }
+
+    @ViewBuilder
+    private func guideButton(_ title: String, icon: String, prominent: Bool = false,
+                             action: @escaping () -> Void) -> some View {
+        if prominent {
+            Button(action: action) {
+                Label(title, systemImage: icon).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        } else {
+            Button(action: action) {
+                Label(title, systemImage: icon).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+        }
+    }
+
+    private func presentLocalImport() {
+        DocumentImporter.present(
+            onPick: { url in handlePickedURL(url) },
+            onCancel: { }
+        )
+    }
+
     // MARK: - 右上 ⋯ 菜单
 
     private var moreMenu: some View {
         Menu {
+            // 本地导入已露在右上（⬇︎ 图标），这里不再重复
             Section("添加书籍") {
-                Button {
-                    DocumentImporter.present(
-                        onPick: { url in handlePickedURL(url) },
-                        onCancel: { }
-                    )
-                } label: {
-                    Label("本地导入（TXT/EPUB/PDF/DOCX/MOBI/AZW3/CBZ）", systemImage: "square.and.arrow.down.on.square")
-                }
                 Button {
                     showURLSheet = true
                 } label: {
