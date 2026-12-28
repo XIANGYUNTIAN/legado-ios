@@ -1,0 +1,103 @@
+name: build-fallback
+# macOS arm64 托管 runner 紧缺时（actions/runner-images#15291），build-ios-ipa 的 build 作业会排队约 15 分钟后
+# 被取消（runner_name 为空、一步没跑）。本工作流在这种情况下用 macos-15-intel 改派同一分支、同一 publish
+# 标记的构建，每个原 run 最多一次：
+#   - 只处理 conclusion=cancelled、build 作业 runner_name 为空且 0 个步骤、排队 ≥ 10 分钟的 run（手动取消不算）；
+#   - 原 run 本身已是改派（标题含 [fallback-of:）或已跑在 intel 上 → 不再改派（防循环）；
+#   - 已有 [fallback-of:<原 run id>] 的改派 run → 跳过（原 run 被重跑后再次取消也不会重复改派）；
+#   - 分支已前进到新提交 → 跳过（新提交有自己的构建）；
+#   - 构建号来自 project.yml 不变；原 run 没有进入 publish，改派 run 的 publish 作业遇到同名 release 会删除重建。
+# 手动调试：workflow_dispatch 填 run_id，dry_run 默认 true 只打印判断不改派。
+
+on:
+  workflow_run:
+    workflows: ["build-ios-ipa"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "要检查的 build-ios-ipa run id"
+        required: true
+        type: string
+      dry_run:
+        description: "只打印判断，不改派"
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: build-fallback-${{ inputs.run_id || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  fallback:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+      FALLBACK_RUNNER: macos-15-intel
+    steps:
+      - name: Decide and re-dispatch
+        run: |
+          set -euo pipefail
+          skip() { echo "skip: $*"; echo "### 不改派 run $RUN_ID：$*" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+
+          RUN=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          CONC=$(jq -r '.conclusion // ""' <<<"$RUN")
+          TITLE=$(jq -r '.display_title // ""' <<<"$RUN")
+          BRANCH=$(jq -r '.head_branch // ""' <<<"$RUN")
+          SHA=$(jq -r '.head_sha' <<<"$RUN")
+          EVENT=$(jq -r '.event' <<<"$RUN")
+          ATTEMPT=$(jq -r '.run_attempt' <<<"$RUN")
+          WF_PATH=$(jq -r '.path' <<<"$RUN")
+          CREATED=$(jq -r '.created_at' <<<"$RUN")
+          echo "run $RUN_ID attempt $ATTEMPT: $CONC · $EVENT · $BRANCH@${SHA::7} · $WF_PATH · $TITLE"
+
+          [ "$WF_PATH" = ".github/workflows/build-ios.yml" ] || skip "不是 build-ios.yml（$WF_PATH）"
+          [ "$CONC" = "cancelled" ] || skip "结论是 $CONC，不是 cancelled"
+          case "$TITLE" in *"[fallback-of:"*) skip "原 run 已是自动改派，不再改派" ;; esac
+          [ -n "$BRANCH" ] || skip "没有分支（标签或 PR 构建）"
+
+          JOB=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+                --jq '[.jobs[] | select(.name == "build")][0]')
+          [ -n "$JOB" ] && [ "$JOB" != "null" ] || skip "找不到 build 作业"
+          JCONC=$(jq -r '.conclusion // ""' <<<"$JOB")
+          RUNNER=$(jq -r '.runner_name // ""' <<<"$JOB")
+          NSTEPS=$(jq -r '.steps | length' <<<"$JOB")
+          LABELS=$(jq -r '.labels | join(",")' <<<"$JOB")
+          WAIT=$(jq -r '((.completed_at | fromdateiso8601) - (.created_at | fromdateiso8601))' <<<"$JOB")
+          echo "build job: $JCONC runner='$RUNNER' steps=$NSTEPS labels=$LABELS queued=${WAIT}s"
+          [ "$JCONC" = "cancelled" ] || skip "build 作业结论 $JCONC"
+          [ -z "$RUNNER" ] && [ "$NSTEPS" = "0" ] || skip "build 作业已分到 runner（$RUNNER，$NSTEPS 步）——不是 runner 未分配"
+          [ "$WAIT" -ge 600 ] || skip "排队仅 ${WAIT}s 就取消，按手动取消处理"
+          case ",$LABELS," in *intel*) skip "原 run 已在 intel runner（$LABELS）" ;; esac
+
+          HEAD=$(gh api "repos/$GH_REPO/branches/$BRANCH" --jq .commit.sha)
+          [ "$HEAD" = "$SHA" ] || skip "$BRANCH 已前进到 ${HEAD::7}（原 ${SHA::7}），新提交有自己的构建"
+
+          DUP=$(gh api "repos/$GH_REPO/actions/workflows/build-ios.yml/runs?event=workflow_dispatch&branch=$BRANCH&created=%3E%3D$CREATED&per_page=50" \
+                --jq "[.workflow_runs[] | select(.display_title | contains(\"[fallback-of:$RUN_ID]\"))] | length")
+          [ "$DUP" = "0" ] || skip "已有 $DUP 个改派 run"
+
+          case "$TITLE" in
+            *"[publish]"*) PUBLISH=true ;;
+            *"[runner:"*) PUBLISH=false ;;
+            *) # 旧标题没有标记：只有 main 的 push 会发布
+               if [ "$EVENT" = "push" ] && [ "$BRANCH" = "main" ]; then PUBLISH=true; else PUBLISH=false; fi ;;
+          esac
+
+          echo "→ dispatch build-ios.yml ref=$BRANCH runner=$FALLBACK_RUNNER publish=$PUBLISH fallback_of=$RUN_ID"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "### dry run：会改派 run $RUN_ID → $FALLBACK_RUNNER（$BRANCH，publish=$PUBLISH）" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh workflow run build-ios.yml --ref "$BRANCH" \
+            -f runner="$FALLBACK_RUNNER" -f publish="$PUBLISH" -f fallback_of="$RUN_ID"
+          echo "### 已改派 run $RUN_ID → $FALLBACK_RUNNER（$BRANCH@${SHA::7}，publish=$PUBLISH）" >> "$GITHUB_STEP_SUMMARY"

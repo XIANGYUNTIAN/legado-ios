@@ -1,4 +1,7 @@
 name: build-ios-ipa
+# 标题里带 runner / publish / fallback 标记，build-fallback.yml 靠它判断（workflow_run 事件拿不到 inputs）
+run-name: >-
+  ${{ github.event_name }} ${{ github.ref_name }}@${{ github.sha }} [runner:${{ inputs.runner || 'macos-15' }}]${{ (github.event_name == 'push' || inputs.publish) && ' [publish]' || '' }}${{ inputs.fallback_of && format(' [fallback-of:{0}]', inputs.fallback_of) || '' }}
 
 on:
   workflow_dispatch:
@@ -7,6 +10,19 @@ on:
         description: "发布到 GitHub prerelease + AltStore/SideStore 源（dist 分支）"
         type: boolean
         default: false
+      runner:
+        description: "构建机（macOS arm64 排不到时选 intel）"
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26
+          - macos-26-intel
+      fallback_of:
+        description: "（自动填写）被 runner 未分配取消后改派的原 run id；手动运行留空"
+        type: string
+        default: ""
   push:
     branches: [main]
     paths:
@@ -19,7 +35,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    # push 事件没有 inputs → macos-15；runner 未分配被取消时 build-fallback.yml 会用 macos-15-intel 改派一次
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 30
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -29,12 +46,25 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Select latest stable Xcode
+        id: xcode
+        continue-on-error: true
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
 
+      - name: Fallback Xcode selection
+        if: steps.xcode.outcome != 'success'
+        run: |
+          # 不同镜像（arm64 / intel / macos-26）预装的 Xcode 不同：取 /Applications 里版本号最大的非 beta Xcode
+          X=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -viE 'beta|rc' \
+              | sed -E 's#^/Applications/Xcode_([0-9.]+)\.app$#\1 &#' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 | cut -d' ' -f2)
+          if [ -z "$X" ]; then X=/Applications/Xcode.app; fi
+          echo "select $X"
+          sudo xcode-select -s "$X/Contents/Developer"
+
       - name: Show tool versions
         run: |
+          echo "runner: ${RUNNER_NAME:-?} $(uname -m) $(sw_vers -productVersion)"
           xcodebuild -version
           swift --version
 
