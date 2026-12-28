@@ -220,4 +220,31 @@ enum ScrollListeningPosition {
         let upperThird = viewportTop + viewportHeight / 3
         return !(minY >= viewportTop - 2 && minY <= upperThird)
     }
+
+    /// 比视口还高的段：段首对齐不够用（读到后半段时会滚出屏幕），改按朗读句跟随
+    static func isTallParagraph(height: Double, viewportHeight: Double) -> Bool {
+        viewportHeight > 0 && height > viewportHeight
+    }
+
+    /// 长段内朗读句的 y（内容坐标）：按段内已读字符比例估算（ratio 0...1）
+    static func speakingY(minY: Double, height: Double, ratio: Double) -> Double {
+        minY + max(0, min(1, ratio)) * max(0, height)
+    }
+
+    /// 长段跟读：朗读句落在视口 [15%, 70%] 以内不滚（返回 nil）；否则返回 scrollTo(段, anchor:) 的 anchor y，
+    /// 使朗读句落到视口 targetY（默认 30%）处。
+    /// 推导：anchor = a 时，段内 a 处与视口 a 处对齐 → 新视口顶 = minY + a·(H − Vh)；
+    /// 要让 minY + r·H = 顶 + t·Vh ⇒ a = (r·H − t·Vh) / (H − Vh)，夹到 0...1（段首 / 段尾贴边）。
+    static func tallParagraphAnchor(minY: Double, height: Double, viewportTop: Double,
+                                    viewportHeight: Double, ratio: Double,
+                                    targetY: Double = 0.3) -> Double? {
+        guard isTallParagraph(height: height, viewportHeight: viewportHeight) else { return nil }
+        let y = speakingY(minY: minY, height: height, ratio: ratio)
+        let lo = viewportTop + viewportHeight * 0.15
+        let hi = viewportTop + viewportHeight * 0.7
+        if y >= lo && y <= hi { return nil }
+        let r = max(0, min(1, ratio))
+        let a = (r * height - targetY * viewportHeight) / (height - viewportHeight)
+        return max(0, min(1, a))
+    }
 }

@@ -504,6 +504,8 @@ struct BookReaderView: View {
             }
             // 屏幕常亮 / 自定义亮度：进入应用，离开恢复
             .readerSessionEffects()
+            // 听书菜单「自定义…」定时
+            .modifier(SpeechCustomSleepAlert(tts: tts))
     }
 
     private func changeHandlers<V: View>(_ content: V) -> some View {
@@ -739,6 +741,10 @@ struct BookReaderView: View {
             // 跟读：朗读段 / 朗读章 / 已加载章节范围变化 → 朗读段不在视口上三分之一时平滑滚过去
             // （自由浏览中不把正文拽回朗读处；跨章时朗读章已追加在下方，直接滚过去，不回顶重排）
             .onChange(of: scrollFollowKey) { _, _ in followSpeechInScrollMode(proxy, force: false) }
+            // 比屏幕还高的长段：按段内朗读位置（约每 40 字发布一次）跟到当前句，不让朗读句滚出屏幕
+            .onReceive(tts.speakingOffsetSubject) { offset in
+                followSpeechInScrollMode(proxy, force: false, speakingOffset: offset)
+            }
             // 「回到朗读处」/ 自动恢复：无论在不在上三分之一都对齐一次
             .onChange(of: scrollFollowTrigger) { _, _ in followSpeechInScrollMode(proxy, force: true) }
             // 用户拖动正文（程序 scrollTo 不算）→ 自由浏览；减速 / 松手顺延 5 秒自动恢复
@@ -935,7 +941,7 @@ struct BookReaderView: View {
 
     /// 跟读滚动：朗读段不在视口上三分之一时平滑滚到上三分之一（force：回到朗读处，总是对齐）
     @MainActor
-    private func followSpeechInScrollMode(_ proxy: ScrollViewProxy, force: Bool) {
+    private func followSpeechInScrollMode(_ proxy: ScrollViewProxy, force: Bool, speakingOffset: Int? = nil) {
         guard listeningHere, settings.pageMode == .scroll, force || follow.isFollowing,
               !tts.paragraphs.isEmpty, tts.chapterIndex >= firstLoadedIndex, tts.chapterIndex <= lastLoadedIndex
         else { return }
@@ -954,6 +960,33 @@ struct BookReaderView: View {
             try? await Task.sleep(nanoseconds: 60_000_000)
             guard listeningHere, force || follow.isFollowing, tts.chapterIndex == chapter else { return }
             let frame = lineStart.flatMap { paragraphFrames.frame(.text, chapter: chapter, offset: $0) }
+            // 长段（高于视口）：按段内朗读字符比例估算当前句的 y，句子不在视口 15%–70% 时滚到 30% 处
+            if let frame, let start = lineStart, let viewport = scrollViewport(),
+               ScrollListeningPosition.isTallParagraph(height: frame.height, viewportHeight: viewport.height) {
+                let length = max(1, (frame.text as NSString).length)
+                let spoken = speakingOffset ?? tts.speakingOffset
+                let ratio = Double(max(0, spoken - start)) / Double(length)
+                let anchor: Double?
+                if force {
+                    let a = ScrollListeningPosition.tallParagraphAnchor(
+                        minY: frame.minY, height: frame.height, viewportTop: viewport.top,
+                        viewportHeight: viewport.height, ratio: ratio)
+                    // 强制对齐时句子已在带内也对齐一次（回到朗读处）
+                    anchor = a ?? max(0, min(1, (ratio * frame.height - 0.3 * viewport.height)
+                                                 / (frame.height - viewport.height)))
+                } else {
+                    anchor = ScrollListeningPosition.tallParagraphAnchor(
+                        minY: frame.minY, height: frame.height, viewportTop: viewport.top,
+                        viewportHeight: viewport.height, ratio: ratio)
+                }
+                guard let anchor else { return }
+                withAnimation(.easeInOut(duration: 0.45)) {
+                    proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: anchor))
+                }
+                return
+            }
+            // 段内位置更新只服务长段；普通段由段落切换触发跟读
+            if speakingOffset != nil { return }
             if !force, let viewport = scrollViewport(),
                !ScrollListeningPosition.needsFollowScroll(paragraphMinY: frame?.minY,
                                                           viewportTop: viewport.top,
@@ -2747,7 +2780,8 @@ extension BookReaderView {
         if let failure = tts.loadFailure { return failure }
         if tts.isLoading { return "正在加载章节…" }
         guard !tts.paragraphs.isEmpty else { return tts.isPlaying ? "朗读中" : "已暂停" }
-        return "\(tts.isPlaying ? "朗读中" : "已暂停") · \(tts.paragraphIndex + 1)/\(tts.paragraphs.count)"
+        let sleep = tts.sleepAtChapterEnd ? " · 本章结束停" : (tts.hasSleepTimer ? " · 定时中" : "")
+        return "\(tts.isPlaying ? "朗读中" : "已暂停") · \(tts.paragraphIndex + 1)/\(tts.paragraphs.count)\(sleep)"
     }
 
     // MARK: 音量键翻页
