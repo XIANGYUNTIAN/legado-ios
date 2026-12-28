@@ -355,26 +355,15 @@ final class SpeechController: NSObject, ObservableObject {
             var startBase = 0
             if let startOffset = pendingStartOffset {
                 pendingStartOffset = nil
-                let firstBody = inject ? 1 : 0
-                var hit: Int?
-                for i in firstBody..<paragraphs.count where paragraphOffsets[i] <= startOffset {
-                    hit = i
-                }
-                if let hit {
-                    paragraphIndex = hit
-                    let intra = startOffset - paragraphOffsets[hit]
-                    let length = (paragraphs[hit] as NSString).length
-                    // 偏移落在段尾之后（段间空行 / 缩进）：从下一段开始
-                    if intra >= length {
-                        if hit + 1 < paragraphs.count {
-                            paragraphIndex = hit + 1
-                        }
-                    } else if intra > 0 {
-                        startBase = intra
-                    }
-                } else if inject {
-                    // 偏移在第一段正文之前：跳过注入标题，从正文首段读
-                    paragraphIndex = firstBody < paragraphs.count ? firstBody : 0
+                // 纯逻辑见 ScrollListeningPosition.startParagraph（tools/listening_follow_harness 覆盖：
+                // 段首缩进、空行、段尾之后、注入标题等）
+                if let start = ScrollListeningPosition.startParagraph(
+                    offsets: paragraphOffsets,
+                    lengths: paragraphs.map { ($0 as NSString).length },
+                    firstBody: inject ? 1 : 0,
+                    startOffset: startOffset) {
+                    paragraphIndex = start.index
+                    startBase = start.intra
                 }
             }
 
