@@ -37,7 +37,8 @@ jobs:
   build:
     # push 事件没有 inputs → macos-15；runner 未分配被取消时 build-fallback.yml 会用 macos-15-intel 改派一次
     runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 30
+    # intel 机编译慢约一倍
+    timeout-minutes: ${{ contains(inputs.runner, 'intel') && 55 || 35 }}
     outputs:
       version: ${{ steps.meta.outputs.version }}
       build: ${{ steps.meta.outputs.build }}
@@ -111,7 +112,18 @@ jobs:
         run: python3 tools/altstore/make_notes.py --self-test
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          # 官方 release 的通用二进制（数秒）；intel runner 上 brew install 要 8 分钟左右，只作后备
+          XG_VERSION=2.49.1
+          if curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+               "https://github.com/yonaskolb/XcodeGen/releases/download/$XG_VERSION/xcodegen.zip" \
+             && unzip -q -o "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP" \
+             && "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version; then
+            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::XcodeGen release download failed, falling back to brew"
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          fi
 
       - name: Generate Xcode project
         run: xcodegen generate
