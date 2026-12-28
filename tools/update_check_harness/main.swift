@@ -97,5 +97,28 @@ expect(add == "altstore://source?url=https%3A%2F%2Fraw.githubusercontent.com%2FX
 expect(AppUpdateCore.sizeText(23_900_000) == "22.8 MB", "size text \(AppUpdateCore.sizeText(23_900_000) ?? "")")
 expect(AppUpdateCore.sizeText(nil) == nil, "size nil")
 
+// 下载线路（国内镜像 / GitHub）
+expect(DownloadLine.defaultLine(regionCode: "CN", preferredLanguages: ["en-US"]) == .mirror, "line CN region")
+expect(DownloadLine.defaultLine(regionCode: "US", preferredLanguages: ["zh-Hans-US"]) == .mirror, "line zh-Hans")
+expect(DownloadLine.defaultLine(regionCode: nil, preferredLanguages: ["zh-CN"]) == .mirror, "line zh-CN")
+expect(DownloadLine.defaultLine(regionCode: "TW", preferredLanguages: ["zh-Hant-TW"]) == .github, "line zh-Hant")
+expect(DownloadLine.defaultLine(regionCode: "US", preferredLanguages: ["en-US", "zh-Hans"]) == .github, "line en first")
+expect(DownloadLine.defaultLine(regionCode: nil, preferredLanguages: []) == .github, "line empty")
+expect(DownloadLine.stored("mirror") == .mirror && DownloadLine.stored("x") == nil && DownloadLine.stored(nil) == nil, "line stored")
+let gh = URL(string: "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-35/Legado.ipa")!
+let mirrored = DownloadLine.mirror.apply(to: gh)
+expect(mirrored.absoluteString == "https://gh-proxy.com/https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-35/Legado.ipa", "mirror apply \(mirrored)")
+expect(DownloadLine.mirror.apply(to: mirrored) == mirrored, "mirror apply idempotent")
+expect(DownloadLine.github.apply(to: mirrored) == gh, "github strips prefix")
+expect(DownloadLine.github.apply(to: gh) == gh, "github keeps")
+let other = URL(string: "https://example.com/a.ipa")!
+expect(DownloadLine.mirror.apply(to: other) == other, "mirror only github hosts")
+expect(DownloadLine.mirror.sourceURLString == "https://gh-proxy.com/https://raw.githubusercontent.com/XIANGYUNTIAN/legado-ios/dist/altstore/source-cn.json", "mirror source url")
+expect(DownloadLine.github.sourceURLString == AppUpdateConfig.sourceURLString, "github source url")
+let addCN = AppUpdateCore.addSourceURL(scheme: "sidestore", sourceURL: DownloadLine.mirror.sourceURLString)?.absoluteString ?? ""
+expect(addCN == "sidestore://source?url=https%3A%2F%2Fgh-proxy.com%2Fhttps%3A%2F%2Fraw.githubusercontent.com%2FXIANGYUNTIAN%2Flegado-ios%2Fdist%2Faltstore%2Fsource-cn.json", "add cn source \(addCN)")
+let instCN = AppUpdateCore.installURL(scheme: "sidestore", ipa: mirrored)?.absoluteString ?? ""
+expect(instCN.hasPrefix("sidestore://install?url=https%3A%2F%2Fgh-proxy.com%2Fhttps%3A%2F%2Fgithub.com"), "install cn \(instCN)")
+
 print("update_check_harness: \(checks - failures)/\(checks) passed")
 exit(failures == 0 ? 0 : 1)

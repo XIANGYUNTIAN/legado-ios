@@ -45,6 +45,8 @@ struct BookshelfView: View {
     @State private var switchingBook: Book? = nil
     // 换封面（长按书籍）
     @State private var coverBook: Book? = nil
+    // 编辑书名 / 作者（本地书，长按）
+    @State private var editingBook: Book? = nil
 
     // 长按：书籍详情 / 缓存（打开阅读器并弹下载面板）/ 移出书架
     @State private var detailBook: Book? = nil
@@ -187,6 +189,9 @@ struct BookshelfView: View {
         }
         .sheet(item: $coverBook) { target in
             ChangeCoverView(book: target)
+        }
+        .sheet(item: $editingBook) { target in
+            EditBookInfoView(book: target)
         }
         .onAppear {
             CoverAutoFetcher.shared.attach(bookStore: bookStore, sourceStore: sourceStore)
@@ -515,6 +520,13 @@ struct BookshelfView: View {
             } label: {
                 Label("换封面", systemImage: "photo")
             }
+            if book.isLocalFile {
+                Button {
+                    editingBook = book
+                } label: {
+                    Label("编辑书籍信息", systemImage: "pencil")
+                }
+            }
             if book.supportsRuleReading {
                 Button {
                     switchingBook = book
@@ -708,7 +720,8 @@ struct BookshelfView: View {
             handlePickedData(
                 data,
                 name: url.deletingPathExtension().lastPathComponent,
-                ext: url.pathExtension.lowercased()
+                ext: url.pathExtension.lowercased(),
+                originalFileName: url.lastPathComponent
             )
         } catch {
             showMessage("读取文件失败：\(error.localizedDescription)", true)
@@ -716,11 +729,11 @@ struct BookshelfView: View {
     }
 
     /// 数据已读取，这里只做异步骤落盘与入清单
-    private func handlePickedData(_ data: Data, name: String, ext: String) {
+    private func handlePickedData(_ data: Data, name: String, ext: String, originalFileName: String? = nil) {
         Task {
             do {
                 let book = try await bookStore.importBook(
-                    data: data, suggestedName: name, ext: ext
+                    data: data, suggestedName: name, ext: ext, originalFileName: originalFileName
                 )
                 showMessage("已导入：《\(book.title)》", false)
                 CoverAutoFetcher.shared.trigger(.imported)

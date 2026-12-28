@@ -114,6 +114,8 @@ struct Book: Identifiable, Codable, Equatable {
     var coverOrigin: String?
     /// 最近一次自动获取封面失败的时间（3 天内不再自动重试）；成功或手动换封面后清空
     var coverFetchFailedAt: Date?
+    /// 本地书导入时的原始文件名（含扩展名）；展示书名是从它清洗出来的（去注记 / 作者）
+    var originalFileName: String?
 
     /// 用户手动指定的封面（自动获取不覆盖）
     var coverLocked: Bool { coverOrigin == "manual" || coverOrigin == "photo" }
@@ -137,6 +139,7 @@ struct Book: Identifiable, Codable, Equatable {
     case latestChapterTitle
     case groupId, newChapterCount
     case coverOrigin, coverFetchFailedAt
+    case originalFileName
 }
 
     /// 显式成员初始化器（自定义 init(from:) 后合成成员初始化器被抑制，需手动补回）
@@ -208,5 +211,9 @@ struct Book: Identifiable, Codable, Equatable {
         newChapterCount = (try? c.decodeIfPresent(Int.self, forKey: .newChapterCount)) ?? 0
         coverOrigin = try? c.decodeIfPresent(String.self, forKey: .coverOrigin)
         coverFetchFailedAt = try? c.decodeIfPresent(Date.self, forKey: .coverFetchFailedAt)
+        originalFileName = try? c.decodeIfPresent(String.self, forKey: .originalFileName)
     }
+
+    /// 本地书（有本地文件、不走书源）
+    var isLocalFile: Bool { fileRelativePath?.isEmpty == false && !supportsRuleReading }
 }

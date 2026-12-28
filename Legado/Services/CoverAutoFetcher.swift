@@ -49,7 +49,8 @@ enum CoverSearch {
     static func query(for book: Book) -> (name: String, author: String) {
         let parsed = CoverMatcher.parseFileName(book.title)
         let author = CoverMatcher.normalizeAuthor(book.author) != nil ? book.author : (parsed.author ?? book.author)
-        let name = book.sourceId?.isEmpty == false ? book.title : parsed.title
+        // 本地书：用清洗后的书名（去（1-500章）【完结】精校版 等注记）搜封面
+        let name = book.sourceId?.isEmpty == false ? book.title : BookMetadataParser.cleanTitle(parsed.title)
         return (name.trimmingCharacters(in: .whitespacesAndNewlines), author)
     }
 
@@ -204,6 +205,11 @@ final class CoverAutoFetcher: ObservableObject {
     func attach(bookStore: BookStore, sourceStore: BookSourceStore) {
         self.bookStore = bookStore
         self.sourceStore = sourceStore
+    }
+
+    /// 书名 / 作者改了：允许本次启动内再找一次
+    func forgetAttempt(_ bookID: String) {
+        triedThisLaunch.remove(bookID)
     }
 
     /// 这本书是否需要自动找封面

@@ -350,6 +350,18 @@ struct AboutView: View {
             }
             .disabled(updater.state == .checking)
 
+            Picker(selection: $updater.downloadLine) {
+                ForEach(DownloadLine.allCases) { line in
+                    Text(line.title).tag(line)
+                }
+            } label: {
+                Label("下载线路", systemImage: "network")
+            }
+            .onChange(of: updater.downloadLine) { _, _ in
+                copiedSource = false
+                Task { await updater.check() }
+            }
+
             switch updater.state {
             case .idle, .checking:
                 EmptyView()
@@ -389,14 +401,20 @@ struct AboutView: View {
                 } label: {
                     Label("用 AltStore 更新", systemImage: "arrow.down.app")
                 }
-                Link(destination: info.downloadURL) {
-                    Label("下载 IPA", systemImage: "square.and.arrow.down")
+                Link(destination: updater.downloadURL(for: info)) {
+                    Label("下载 IPA（\(updater.downloadLine.title)）", systemImage: "square.and.arrow.down")
                 }
             }
         } header: {
             Text("更新")
         } footer: {
-            Text("新版本发布到 AltStore / SideStore 源。把源添加到 SideStore 或 AltStore 后，可在其中一键更新（覆盖安装，书架与设置保留）。")
+            VStack(alignment: .leading, spacing: 4) {
+                Text("新版本发布到 AltStore / SideStore 源。把源添加到 SideStore 或 AltStore 后，可在其中一键更新（覆盖安装，书架与设置保留）。")
+                Text("下载线路：「国内镜像」经 gh-proxy.com 加速 GitHub 下载，适合中国大陆网络；海外选「GitHub」。")
+                if let used = updater.usedLine, used != updater.downloadLine {
+                    Text("所选线路读取失败，本次检查经「\(used.title)」完成。")
+                }
+            }
         }
 
         Section {
@@ -411,7 +429,7 @@ struct AboutView: View {
                 Label("添加到 AltStore", systemImage: "plus.app")
             }
             Button {
-                UIPasteboard.general.string = AppUpdateConfig.sourceURLString
+                UIPasteboard.general.string = updater.downloadLine.sourceURLString
                 copiedSource = true
             } label: {
                 Label(copiedSource ? "已复制源地址" : "复制源地址", systemImage: copiedSource ? "checkmark" : "doc.on.doc")
@@ -422,18 +440,19 @@ struct AboutView: View {
                 }
             }
         } header: {
-            Text("添加到 AltStore / SideStore")
+            Text("添加到 AltStore / SideStore（\(updater.downloadLine.title)）")
         } footer: {
-            Text(verbatim: AppUpdateConfig.sourceURLString)
+            Text(verbatim: updater.downloadLine.sourceURLString)
                 .font(.caption2)
                 .textSelection(.enabled)
         }
     }
 
     private func openInstaller(scheme: String, fallback: String, info: AppUpdateInfo) {
+        let ipa = updater.downloadURL(for: info)
         AppUpdateChecker.open([
-            AppUpdateCore.installURL(scheme: scheme, ipa: info.downloadURL),
-            AppUpdateCore.installURL(scheme: fallback, ipa: info.downloadURL)
+            AppUpdateCore.installURL(scheme: scheme, ipa: ipa),
+            AppUpdateCore.installURL(scheme: fallback, ipa: ipa)
         ]) { ok in
             if !ok {
                 openFailedMessage = "没有检测到 SideStore 或 AltStore。可以点「下载 IPA」手动安装。"
@@ -442,12 +461,13 @@ struct AboutView: View {
     }
 
     private func openAddSource(primary: String, fallback: String) {
+        let source = updater.downloadLine.sourceURLString
         AppUpdateChecker.open([
-            AppUpdateCore.addSourceURL(scheme: primary),
-            AppUpdateCore.addSourceURL(scheme: fallback)
+            AppUpdateCore.addSourceURL(scheme: primary, sourceURL: source),
+            AppUpdateCore.addSourceURL(scheme: fallback, sourceURL: source)
         ]) { ok in
             if !ok {
-                UIPasteboard.general.string = AppUpdateConfig.sourceURLString
+                UIPasteboard.general.string = source
                 openFailedMessage = "没有检测到 SideStore 或 AltStore。源地址已复制，可在其中「源 › +」手动粘贴添加。"
             }
         }

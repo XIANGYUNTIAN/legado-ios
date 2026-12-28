@@ -44,6 +44,7 @@ final class BookStore: ObservableObject {
         writer = JSONFileWriter(url: fileURL, delay: 1.0)
         try? FileManager.default.createDirectory(at: booksDir, withIntermediateDirectories: true)
         load()
+        migrateLocalMetadataIfNeeded()
     }
 
     private func load() {
@@ -79,19 +80,22 @@ final class BookStore: ObservableObject {
             data,
             suggestedName: url.deletingPathExtension().lastPathComponent,
             ext: url.pathExtension.lowercased(),
-            remoteURL: nil
+            remoteURL: nil,
+            originalFileName: url.lastPathComponent
         )
     }
 
     /// 由调用方提供文件数据直接入库（如 .fileImporter 回调内已同步读取的数据）。
     /// 与 importLocalFile 的区别：安全作用域 URL 只在选择器回调期间有效，
     /// 旧实现把 URL 带进异步任务再读文件，作用域已失效导致读取失败。
-    func importBook(data: Data, suggestedName: String, ext: String) async throws -> Book {
+    /// - originalFileName: 原始文件名（含扩展名，如「《斗破苍穹》作者：天蚕土豆.txt」）；不传时用 suggestedName.ext
+    func importBook(data: Data, suggestedName: String, ext: String, originalFileName: String? = nil) async throws -> Book {
         try importBookData(
             data,
             suggestedName: suggestedName,
             ext: ext,
-            remoteURL: nil
+            remoteURL: nil,
+            originalFileName: originalFileName
         )
     }
 
@@ -104,7 +108,9 @@ final class BookStore: ObservableObject {
         defer { if secured { source.stopAccessingSecurityScopedResource() } }
 
         let baseName = (suggestedName?.isEmpty == false ? suggestedName! : source.deletingPathExtension().lastPathComponent)
-        let safeName = baseName.filter { !$0.isWhitespace && $0 != "/" && $0 != ":" && $0 != "\\" }
+        let fileMeta = BookMetadataParser.parseFileName(source.lastPathComponent)
+        let displayBase: String = fileMeta.title ?? BookMetadataParser.cleanTitle(baseName)
+        let safeName = Self.safeFileStem(displayBase)
         let fileName = "\(safeName.isEmpty ? "comic" : safeName)_\(String(UUID().uuidString.prefix(8))).cbz"
         let dest = booksDir.appendingPathComponent(fileName)
         try FileManager.default.copyItem(at: source, to: dest)
@@ -112,20 +118,25 @@ final class BookStore: ObservableObject {
 
         let info: (chapters: [ComicChapterGroup], metadata: ComicArchiveMetadata, cover: UIImage?)
         do {
-            info = try await ComicArchiveStore.shared.inspect(url: dest, fallbackTitle: baseName)
+            info = try await ComicArchiveStore.shared.inspect(url: dest, fallbackTitle: displayBase)
         } catch {
             try? FileManager.default.removeItem(at: dest)
             throw error
         }
 
         let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value
-        let metaTitle = [info.metadata.series, info.metadata.title]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
+        var metaTitle: String? = nil
+        for candidate in [info.metadata.series, info.metadata.title] {
+            guard let raw = candidate else { continue }
+            let cleaned: String = BookMetadataParser.cleanTitle(raw)
+            if !BookMetadataParser.isUnusableTitle(cleaned) { metaTitle = cleaned; break }
+        }
+        let fallbackTitle: String = BookMetadataParser.isUnusableTitle(displayBase) ? "未命名漫画" : displayBase
+        let metaAuthor = BookMetadataParser.plausibleAuthor(info.metadata.author)
         var book = Book(
             id: UUID().uuidString,
-            title: metaTitle ?? baseName,
-            author: info.metadata.author ?? "未知",
+            title: metaTitle ?? fallbackTitle,
+            author: metaAuthor ?? fileMeta.author ?? "未知",
             format: .cbz,
             fileRelativePath: "Books/\(fileName)",
             remoteURL: nil,
@@ -133,6 +144,7 @@ final class BookStore: ObservableObject {
             fileSize: size
         )
         book.totalChapterCount = info.chapters.count
+        book.originalFileName = source.lastPathComponent
         if let cover = info.cover { CoverService.shared.setCover(cover, for: book.id) }
         books.append(book)
         persist()
@@ -178,9 +190,9 @@ final class BookStore: ObservableObject {
         }
 
         let ext = inferExtension(url: url, response: http)
-        let rawName = (url.pathComponents.last?.removingPercentEncoding ?? "remote")
+        let rawName = Self.remoteFileName(response: http) ?? (url.pathComponents.last?.removingPercentEncoding ?? "remote")
         let name = (rawName as NSString).deletingPathExtension
-        return try importBookData(data, suggestedName: name, ext: ext, remoteURL: trimmed)
+        return try importBookData(data, suggestedName: name, ext: ext, remoteURL: trimmed, originalFileName: rawName)
     }
 
     // MARK: - 内部
@@ -199,7 +211,8 @@ final class BookStore: ObservableObject {
     }
 
     /// 统一校验 + 落盘 + 写清单
-    private func importBookData(_ data: Data, suggestedName: String, ext: String, remoteURL: String?) throws -> Book {
+    private func importBookData(_ data: Data, suggestedName: String, ext: String, remoteURL: String?,
+                                originalFileName: String? = nil) throws -> Book {
         guard !data.isEmpty else { throw BookImportError.emptyContent }
 
         // 扩展名无法识别（无扩展名 / 云盘文件 UTI 异常）时按内容嗅探：
@@ -244,22 +257,30 @@ final class BookStore: ObservableObject {
             break
         }
 
-        let baseName = suggestedName.isEmpty ? "book" : suggestedName
-        let safeName = baseName.filter { !$0.isWhitespace && $0 != "/" && $0 != ":" && $0 != "\\" }
-        let fileName = "\(safeName)_\(String(UUID().uuidString.prefix(8))).\(lower)"
+        // 原始文件名（保留在记录里）；书名 / 作者从文件名 + 内容解析（去注记、拆作者）
+        let original: String = {
+            if let o = originalFileName?.trimmingCharacters(in: .whitespacesAndNewlines), !o.isEmpty { return o }
+            return ext.isEmpty ? suggestedName : "\(suggestedName).\(ext)"
+        }()
+        let format = BookFormat(rawValue: lower) ?? .txt
+        let fileMeta = BookMetadataParser.parseFileName(original)
+        let stem = Self.safeFileStem(fileMeta.title ?? "")
+        let fileName = "\(stem.isEmpty ? "book" : stem)_\(String(UUID().uuidString.prefix(8))).\(lower)"
         let dest = booksDir.appendingPathComponent(fileName)
         try data.write(to: dest, options: .atomic)
 
-        let book = Book(
+        let meta = BookMetadataReader.read(fileURL: dest, format: format, fileName: original)
+        var book = Book(
             id: UUID().uuidString,
-            title: baseName,
-            author: "未知",
-            format: BookFormat(rawValue: lower) ?? .txt,
+            title: meta.title,
+            author: meta.author ?? "未知",
+            format: format,
             fileRelativePath: "Books/\(fileName)",
             remoteURL: remoteURL,
             addedAt: Date(),
             fileSize: Int64(data.count)
         )
+        book.originalFileName = original
         books.append(book)
         persist()
         return book
@@ -573,5 +594,147 @@ extension BookStore {
         books = merged
         persist()
         return (added, updated, skipped)
+    }
+}
+
+// MARK: - 本地书元数据（书名 / 作者）：编辑、一次性迁移、改名后补封面
+
+extension BookStore {
+    /// 落盘文件名主干：去空白 / 路径符 / 开头的点，最长 60 字
+    nonisolated static func safeFileStem(_ raw: String) -> String {
+        let bad: Set<Character> = ["/", ":", "\\", "?", "*", "\"", "<", ">", "|"]
+        var s = String(raw.filter { !$0.isWhitespace && !bad.contains($0) && !$0.isNewline })
+        while s.hasPrefix(".") { s.removeFirst() }
+        return String(s.prefix(60))
+    }
+
+    /// Content-Disposition 里的文件名（filename*=UTF-8''… 优先）
+    nonisolated static func remoteFileName(response: HTTPURLResponse) -> String? {
+        guard let cd = response.value(forHTTPHeaderField: "Content-Disposition") else { return nil }
+        if let r = cd.range(of: #"filename\*\s*=\s*[^']*'[^']*'([^;]+)"#, options: .regularExpression) {
+            let part = String(cd[r]).components(separatedBy: "'").last ?? ""
+            if let v = part.removingPercentEncoding?.trimmingCharacters(in: .whitespaces), !v.isEmpty { return v }
+        }
+        if let r = cd.range(of: #"filename\s*=\s*"?[^";]+"?"#, options: .regularExpression) {
+            var v = String(cd[r])
+            v = v.replacingOccurrences(of: #"^filename\s*=\s*"#, with: "", options: .regularExpression)
+            v = v.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+            if !v.isEmpty { return v.removingPercentEncoding ?? v }
+        }
+        return nil
+    }
+
+    /// 「编辑书籍信息」/ 迁移：改书名作者。生成封面的书清掉失败记录并重新自动找封面（按新书名搜）
+    func updateMetadata(bookID: String, title: String, author: String) {
+        guard let i = books.firstIndex(where: { $0.id == bookID }) else { return }
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let a = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        let newAuthor = a.isEmpty ? "未知" : a
+        guard books[i].title != t || books[i].author != newAuthor else { return }
+        books[i].title = t
+        books[i].author = newAuthor
+        let refetch = prepareCoverRefetch(at: i)
+        persist()
+        if refetch { CoverAutoFetcher.shared.trigger(.imported) }
+    }
+
+    /// 书名 / 作者变了：生成封面按新书名重画；没有真实封面、也不是手选封面的书清掉失败记录，交给自动封面重新找。
+    /// 返回是否需要触发自动封面。
+    @discardableResult
+    private func prepareCoverRefetch(at i: Int) -> Bool {
+        let book = books[i]
+        CoverService.shared.invalidateGenerated(book.id)
+        guard !book.coverLocked, !CoverService.shared.hasRealCover(book) else { return false }
+        books[i].coverFetchFailedAt = nil
+        CoverAutoFetcher.shared.forgetAttempt(book.id)
+        return true
+    }
+
+    /// 「从文件重新识别」：按原始文件名 + 内容重新解析（后台读文件）
+    func reparseMetadata(bookID: String) async -> BookMetadataParser.Meta? {
+        guard let book = book(id: bookID), let url = fileURL(for: book) else { return nil }
+        let name = Self.migrationFileName(book)
+        let format = book.format
+        return await Task.detached(priority: .userInitiated) {
+            BookMetadataReader.read(fileURL: url, format: format, fileName: name)
+        }.value
+    }
+
+    /// 迁移 / 重新识别用的文件名：原始文件名 → 旧版书名（= 旧版导入时的文件名主干）+ 扩展名 → 落盘文件名去 UUID
+    nonisolated static func migrationFileName(_ book: Book) -> String {
+        if let o = book.originalFileName, !o.isEmpty { return o }
+        let ext = book.fileRelativePath.map { ($0 as NSString).pathExtension } ?? book.format.rawValue
+        if !BookMetadataParser.isUnusableTitle(book.title) { return "\(book.title).\(ext)" }
+        if let rel = book.fileRelativePath {
+            let stem = BookMetadataParser.storedFileStem(rel)
+            return "\(stem).\(ext)"
+        }
+        return "\(book.title).\(ext)"
+    }
+
+    private static let metadataMigrationKey = "bookMeta.migrated.v1"
+
+    /// 一次性迁移：作者空 / 未知，或书名为空 / 「txt」的本地书，按文件名 + 内容重新解析书名作者。
+    /// 漫画包（标题可能来自 ComicInfo）只在书名不可用时改书名，作者照补。
+    func migrateLocalMetadataIfNeeded() {
+        guard !UserDefaults.standard.bool(forKey: Self.metadataMigrationKey) else { return }
+        let docs = documentsDirectory
+        typealias Target = (id: String, url: URL, format: BookFormat, name: String, titleBad: Bool)
+        var targets: [Target] = []
+        for b in books {
+            guard b.isLocalFile, BookMetadataParser.needsMigration(title: b.title, author: b.author),
+                  let rel = b.fileRelativePath else { continue }
+            let t: Target = (id: b.id, url: docs.appendingPathComponent(rel), format: b.format,
+                             name: Self.migrationFileName(b), titleBad: BookMetadataParser.isUnusableTitle(b.title))
+            targets.append(t)
+        }
+        let snapshot = targets
+        guard !targets.isEmpty else {
+            UserDefaults.standard.set(true, forKey: Self.metadataMigrationKey)
+            return
+        }
+        Task { [weak self] in
+            let results = await Task.detached(priority: .utility) { () -> [(String, BookMetadataParser.Meta, Bool, String)] in
+                var out: [(String, BookMetadataParser.Meta, Bool, String)] = []
+                for t in snapshot where FileManager.default.fileExists(atPath: t.url.path) {
+                    let meta = BookMetadataReader.read(fileURL: t.url, format: t.format, fileName: t.name)
+                    out.append((t.id, meta, t.titleBad || t.format != .cbz, t.name))
+                }
+                return out
+            }.value
+            self?.applyMigration(results)
+        }
+    }
+
+    private func applyMigration(_ results: [(String, BookMetadataParser.Meta, Bool, String)]) {
+        var changed = false
+        var refetch = false
+        for (id, meta, replaceTitle, name) in results {
+            guard let i = books.firstIndex(where: { $0.id == id }) else { continue }
+            var touched = false
+            if replaceTitle, meta.title != "未命名" || BookMetadataParser.isUnusableTitle(books[i].title),
+               books[i].title != meta.title {
+                books[i].title = meta.title
+                touched = true
+            }
+            if let a = meta.author, BookMetadataParser.plausibleAuthor(books[i].author) == nil, books[i].author != a {
+                books[i].author = a
+                touched = true
+            }
+            if books[i].originalFileName == nil { books[i].originalFileName = name; changed = true }
+            if touched {
+                changed = true
+                if prepareCoverRefetch(at: i) { refetch = true }
+            }
+        }
+        UserDefaults.standard.set(true, forKey: Self.metadataMigrationKey)
+        if changed { persist() }
+        if refetch { CoverAutoFetcher.shared.trigger(.imported) }
+    }
+
+    fileprivate var documentsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
     }
 }
