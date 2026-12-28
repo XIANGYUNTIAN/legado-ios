@@ -116,6 +116,9 @@ struct SourceListView: View {
 
     var body: some View {
         List {
+            if !isSelecting {
+                actionRow
+            }
             if !isSelecting && !store.sources.isEmpty {
                 filterBar
             }
@@ -218,49 +221,7 @@ struct SourceListView: View {
                         }
                         .disabled(selection.isEmpty)
                     } else {
-                        Button {
-                            showScan = true
-                        } label: {
-                            Image(systemName: "qrcode.viewfinder")
-                        }
-                        Button {
-                            showCheck = true
-                        } label: {
-                            Image(systemName: "waveform.path.ecg")
-                        }
-                        .disabled(store.sources.isEmpty)
-                        // 加号「+」展开菜单：粘贴/网址导入 + 本地文件导入（合并原独立 folder 入口）
-                        Menu {
-                            Button {
-                                showImport = true
-                            } label: {
-                                Label("粘贴 / 网址导入", systemImage: "doc.on.clipboard")
-                            }
-                            Button {
-                                DocumentImporter.present(
-                                    onPick: { url in
-                                        Task { await importFromLocalFile(url) }
-                                    },
-                                    onCancel: { }
-                                )
-                            } label: {
-                                Label("从文件导入", systemImage: "folder")
-                            }
-                            Divider()
-                            Button {
-                                showMaker = true
-                            } label: {
-                                Label("制作书源", systemImage: "wand.and.stars")
-                            }
-                        } label: {
-                            Image(systemName: "plus")
-                        }
-                        Button {
-                            showExport = true
-                        } label: {
-                            Image(systemName: "square.and.arrow.up")
-                        }
-                        .disabled(store.sources.isEmpty)
+                        // 导入 / 扫码 / 制作 / 校验 / 导出 都在列表顶部的操作行里直接露出，这里只留批量选择
                         Button {
                             isSelecting = true
                             selection = []
@@ -284,7 +245,7 @@ struct SourceListView: View {
         .sheet(isPresented: $showExport) {
             SourceExportSheet(sources: store.sources)
         }
-        .sheet(isPresented: $showCheck) {
+        .sheet(isPresented: $showCheck, onDismiss: { respondMs = SourceResponseTimes.all() }) {
             SourceCheckView(
                 sources: store.sources,
                 onApplySelection: { ids in
@@ -296,7 +257,8 @@ struct SourceListView: View {
                 onDelete: { ids in
                     store.delete(ids: Array(ids))
                     selection.subtract(ids)
-                }
+                },
+                onDisable: { ids in store.setEnabled(ids: ids, false) }
             )
         }
         .confirmationDialog("确认删除", isPresented: $showDeleteConfirm) {
@@ -310,18 +272,13 @@ struct SourceListView: View {
         }
         .overlay {
             if store.sources.isEmpty {
+                // 导入 / 制作入口就在列表顶部操作行，空状态只做说明（不再重复放按钮）
                 ContentUnavailableView {
                     Label("暂无书源", systemImage: "server.rack")
                 } description: {
-                    Text("点击右上角 + 导入 legado 格式书源 JSON，或输入小说网站网址自动制作书源")
-                } actions: {
-                    Button {
-                        showMaker = true
-                    } label: {
-                        Label("制作书源", systemImage: "wand.and.stars")
-                    }
-                    .buttonStyle(.borderedProminent)
+                    Text("点上方「粘贴/网址」「本地文件」「扫码」导入 legado 格式书源 JSON，或点「制作」输入小说网站网址自动生成")
                 }
+                .allowsHitTesting(false)
             }
         }
         .alert("书源导入", isPresented: Binding(
@@ -375,6 +332,45 @@ struct SourceListView: View {
         let f = DateFormatter()
         f.dateFormat = "yy-MM-dd"
         return f.string(from: Date(timeIntervalSince1970: seconds))
+    }
+
+    // MARK: - 顶部操作行（原 + 菜单 / 工具栏图标里的入口全部露出，不再重复放在工具栏）
+
+    private var actionRow: some View {
+        HStack(spacing: 0) {
+            actionTile("粘贴/网址", icon: "doc.on.clipboard") { showImport = true }
+            actionTile("本地文件", icon: "folder") {
+                DocumentImporter.present(
+                    onPick: { url in Task { await importFromLocalFile(url) } },
+                    onCancel: { }
+                )
+            }
+            actionTile("扫码", icon: "qrcode.viewfinder") { showScan = true }
+            actionTile("制作", icon: "wand.and.stars") { showMaker = true }
+            actionTile("校验", icon: "waveform.path.ecg", disabled: store.sources.isEmpty) { showCheck = true }
+            actionTile("导出", icon: "square.and.arrow.up", disabled: store.sources.isEmpty) { showExport = true }
+        }
+        .buttonStyle(.borderless)
+        .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
+    }
+
+    private func actionTile(_ title: String, icon: String, disabled: Bool = false,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .regular))
+                    .frame(height: 24)
+                Text(title)
+                    .font(.caption2)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .disabled(disabled)
+        .accessibilityLabel(title)
     }
 
     // MARK: - 筛选 / 排序 / 批量启停
@@ -510,7 +506,7 @@ struct SourceListView: View {
 
     private func importFromLocalFile(_ url: URL) async {
         do {
-            let text = try readSourceFileText(from: url)
+            let text = try SourceFileText.read(from: url)
             let count = try await store.importSources(from: text)
             importResult = count > 0
                 ? "成功导入 \(count) 个书源"
@@ -520,30 +516,4 @@ struct SourceListView: View {
         }
     }
 
-    /// 读取本地书源文件文本，按 UTF-8 → UTF-16 → GB18030 顺序尝试解码，
-    /// 兼容中文书源常见的 GBK/GB18030 编码文件。
-    private func readSourceFileText(from url: URL) throws -> String {
-        let data = try Data(contentsOf: url)
-        let candidates: [String.Encoding] = [.utf8, .utf16, .utf16LittleEndian, .utf16BigEndian]
-        for enc in candidates {
-            if let s = String(data: data, encoding: enc),
-               !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return s
-            }
-        }
-        let gb18030 = String.Encoding(
-            rawValue: CFStringConvertEncodingToNSStringEncoding(
-                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-            )
-        )
-        if let s = String(data: data, encoding: gb18030),
-           !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return s
-        }
-        throw NSError(
-            domain: "SourceImport",
-            code: -1,
-            userInfo: [NSLocalizedDescriptionKey: "文件编码无法识别（需 UTF-8 / UTF-16 / GB18030）"]
-        )
-    }
 }

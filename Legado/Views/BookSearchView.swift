@@ -294,7 +294,7 @@ struct BookSearchView: View {
     private var searchUnavailableReason: String {
         let all = sourceStore.sources
         guard !all.isEmpty else {
-            return "尚未导入任何书源。请到「书源」页，点右上角 + 或扫码导入 legado 书源 JSON。"
+            return "尚未导入任何书源。请到「我的 › 书源管理」顶部点「粘贴/网址」「本地文件」或「扫码」导入 legado 书源 JSON。"
         }
         let trimmedSearchURLCount = all.filter {
             !($0.searchUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

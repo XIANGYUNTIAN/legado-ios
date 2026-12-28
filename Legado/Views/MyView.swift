@@ -23,7 +23,7 @@ struct MyView: View {
     ]
 
     // 去重原则（六阅）：每个功能在「我的」里只出现一次。
-    // - 导入书源 / 扫码导入：在「书源管理」右上 + / 扫码，这里不再单列
+    // - 导入书源 / 扫码导入 / 本地文件 / 导出：在「书源管理」顶部操作行，这里不再单列
     // - 订阅源：底部「订阅」标签页本身就是订阅源管理
     // - 书架布局 / 列数：书架右上 ⋯
     // - 替换净化总开关：替换净化页顶部
@@ -129,6 +129,7 @@ struct MyView: View {
                 onDelete: { ids in
                     sourceStore.delete(ids: Array(ids))
                 },
+                onDisable: { ids in sourceStore.setEnabled(ids: ids, false) },
                 showsApplySelection: false
             )
         }
@@ -139,7 +140,7 @@ struct MyView: View {
         .alert("还没有书源", isPresented: $showNoSourceAlert) {
             Button("好", role: .cancel) { }
         } message: {
-            Text("请先在「书源管理」右上 + 导入书源，再进行校验。")
+            Text("请先在「书源管理」顶部点「粘贴/网址」「本地文件」或「扫码」导入书源，再进行校验。")
         }
     }
 
