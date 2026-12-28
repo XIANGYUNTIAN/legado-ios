@@ -23,6 +23,15 @@
       "versions": [
         {
           "version": "1.0.0",
+          "buildVersion": "38",
+          "date": "2026-12-28T02:15:17Z",
+          "localizedDescription": "本次更新\n- 常规修复与优化",
+          "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-38/Legado.ipa",
+          "size": 23033284,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.0.0",
           "buildVersion": "37",
           "date": "2026-12-28T01:14:59Z",
           "localizedDescription": "本次更新\n- 「我的」新增制作书源磁贴，与书源管理并列；移除重复的阅读设置入口",
@@ -65,10 +74,10 @@
         }
       },
       "version": "1.0.0",
-      "versionDate": "2026-12-28T01:14:59Z",
-      "versionDescription": "本次更新\n- 「我的」新增制作书源磁贴，与书源管理并列；移除重复的阅读设置入口",
-      "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-37/Legado.ipa",
-      "size": 23034258
+      "versionDate": "2026-12-28T02:15:17Z",
+      "versionDescription": "本次更新\n- 常规修复与优化",
+      "downloadURL": "https://github.com/XIANGYUNTIAN/legado-ios/releases/download/build-38/Legado.ipa",
+      "size": 23033284
     }
   ],
   "news": []
