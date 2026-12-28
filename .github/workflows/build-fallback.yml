@@ -2,7 +2,7 @@ name: build-fallback
 # macOS arm64 托管 runner 紧缺时（actions/runner-images#15291），build-ios-ipa 的 build 作业会排队约 15 分钟后
 # 被取消（runner_name 为空、一步没跑）。本工作流在这种情况下用 macos-15-intel 改派同一分支、同一 publish
 # 标记的构建，每个原 run 最多一次：
-#   - 只处理 conclusion=cancelled、build 作业 runner_name 为空且 0 个步骤、排队 ≥ 10 分钟的 run（手动取消不算）；
+#   - 只处理 conclusion=cancelled / failure（2026-12-28 实测 runner 未分配 15 分钟被取消时整 run 结论是 failure）、build 作业 runner_name 为空且 0 个步骤、排队 ≥ 10 分钟的 run（手动取消不算）；
 #   - 原 run 本身已是改派（标题含 [fallback-of:）或已跑在 intel 上 → 不再改派（防循环）；
 #   - 已有 [fallback-of:<原 run id>] 的改派 run → 跳过（原 run 被重跑后再次取消也不会重复改派）；
 #   - 分支已前进到新提交 → 跳过（新提交有自己的构建）；
@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   fallback:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'cancelled'
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -61,7 +61,7 @@ jobs:
           echo "run $RUN_ID attempt $ATTEMPT: $CONC · $EVENT · $BRANCH@${SHA::7} · $WF_PATH · $TITLE"
 
           [ "$WF_PATH" = ".github/workflows/build-ios.yml" ] || skip "不是 build-ios.yml（$WF_PATH）"
-          [ "$CONC" = "cancelled" ] || skip "结论是 $CONC，不是 cancelled"
+          case "$CONC" in cancelled|failure) ;; *) skip "结论是 $CONC，不是 cancelled / failure" ;; esac
           case "$TITLE" in *"[fallback-of:"*) skip "原 run 已是自动改派，不再改派" ;; esac
           [ -n "$BRANCH" ] || skip "没有分支（标签或 PR 构建）"
 
@@ -78,6 +78,11 @@ jobs:
           [ -z "$RUNNER" ] && [ "$NSTEPS" = "0" ] || skip "build 作业已分到 runner（$RUNNER，$NSTEPS 步）——不是 runner 未分配"
           [ "$WAIT" -ge 600 ] || skip "排队仅 ${WAIT}s 就取消，按手动取消处理"
           case ",$LABELS," in *intel*) skip "原 run 已在 intel runner（$LABELS）" ;; esac
+
+          # 同一提交已有别的构建在跑或已成功（例如手动另开了 intel 构建）：不再重复改派
+          OTHER=$(gh api "repos/$GH_REPO/actions/workflows/build-ios.yml/runs?branch=$BRANCH&head_sha=$SHA&per_page=50" \
+                --jq "[.workflow_runs[] | select(.id != $RUN_ID) | select(.status != \"completed\" or .conclusion == \"success\")] | length")
+          [ "$OTHER" = "0" ] || skip "同一提交已有 $OTHER 个其他构建在跑或已成功"
 
           HEAD=$(gh api "repos/$GH_REPO/branches/$BRANCH" --jq .commit.sha)
           [ "$HEAD" = "$SHA" ] || skip "$BRANCH 已前进到 ${HEAD::7}（原 ${SHA::7}），新提交有自己的构建"
