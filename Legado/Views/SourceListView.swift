@@ -23,8 +23,6 @@ struct SourceListView: View {
     @State private var showImport = false
     @State private var showScan = false
     @State private var showExport = false
-    @State private var showCheck = false
-    @State private var showMaker = false
 
     // 本地文件导入结果提示
     @State private var importResult: String?
@@ -221,7 +219,7 @@ struct SourceListView: View {
                         }
                         .disabled(selection.isEmpty)
                     } else {
-                        // 导入 / 扫码 / 制作 / 校验 / 导出 都在列表顶部的操作行里直接露出，这里只留批量选择
+                        // 导入 / 扫码 / 导出 都在列表顶部的操作行里直接露出（制作书源、书源校验在「我的 › 常用」），这里只留批量选择
                         Button {
                             isSelecting = true
                             selection = []
@@ -235,31 +233,11 @@ struct SourceListView: View {
         .sheet(isPresented: $showImport) {
             ImportSourceView()
         }
-        .sheet(isPresented: $showMaker) {
-            SourceMakerView()
-                .environmentObject(store)
-        }
         .sheet(isPresented: $showScan) {
             QRSourceScanSheet()
         }
         .sheet(isPresented: $showExport) {
             SourceExportSheet(sources: store.sources)
-        }
-        .sheet(isPresented: $showCheck, onDismiss: { respondMs = SourceResponseTimes.all() }) {
-            SourceCheckView(
-                sources: store.sources,
-                onApplySelection: { ids in
-                    // 失效源「直接选中」：回到书源列表即进入勾选模式，由用户自助决定
-                    // 一键删除还是取消部分勾选后删除。
-                    isSelecting = true
-                    selection = ids
-                },
-                onDelete: { ids in
-                    store.delete(ids: Array(ids))
-                    selection.subtract(ids)
-                },
-                onDisable: { ids in store.setEnabled(ids: ids, false) }
-            )
         }
         .confirmationDialog("确认删除", isPresented: $showDeleteConfirm) {
             Button("删除 \(selection.count) 个书源", role: .destructive) {
@@ -272,11 +250,11 @@ struct SourceListView: View {
         }
         .overlay {
             if store.sources.isEmpty {
-                // 导入 / 制作入口就在列表顶部操作行，空状态只做说明（不再重复放按钮）
+                // 导入入口就在列表顶部操作行，空状态只做说明（不再重复放按钮）
                 ContentUnavailableView {
                     Label("暂无书源", systemImage: "server.rack")
                 } description: {
-                    Text("点上方「粘贴/网址」「本地文件」「扫码」导入 legado 格式书源 JSON，或点「制作」输入小说网站网址自动生成")
+                    Text("点上方「粘贴/网址」「本地文件」「扫码」导入 legado 格式书源 JSON，或到「我的 › 制作书源」输入网址自动生成")
                 }
                 .allowsHitTesting(false)
             }
@@ -334,7 +312,7 @@ struct SourceListView: View {
         return f.string(from: Date(timeIntervalSince1970: seconds))
     }
 
-    // MARK: - 顶部操作行（原 + 菜单 / 工具栏图标里的入口全部露出，不再重复放在工具栏）
+    // MARK: - 顶部操作行（导入三种方式 + 导出，四等分；制作书源 / 书源校验在「我的 › 常用」，不在这里重复）
 
     private var actionRow: some View {
         HStack(spacing: 0) {
@@ -346,12 +324,10 @@ struct SourceListView: View {
                 )
             }
             actionTile("扫码", icon: "qrcode.viewfinder") { showScan = true }
-            actionTile("制作", icon: "wand.and.stars") { showMaker = true }
-            actionTile("校验", icon: "waveform.path.ecg", disabled: store.sources.isEmpty) { showCheck = true }
             actionTile("导出", icon: "square.and.arrow.up", disabled: store.sources.isEmpty) { showExport = true }
         }
         .buttonStyle(.borderless)
-        .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
+        .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
     }
 
     private func actionTile(_ title: String, icon: String, disabled: Bool = false,
@@ -359,10 +335,10 @@ struct SourceListView: View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 19, weight: .regular))
-                    .frame(height: 24)
+                    .font(.system(size: 20, weight: .regular))
+                    .frame(height: 26)
                 Text(title)
-                    .font(.caption2)
+                    .font(.caption)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
