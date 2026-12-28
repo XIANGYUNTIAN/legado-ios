@@ -33,7 +33,39 @@ fn("斗破苍穹 by 天蚕土豆.txt", "斗破苍穹", "天蚕土豆")
 fn("《诡秘之主》（精校版全本）作者：爱潜水的乌贼.txt", "诡秘之主", "爱潜水的乌贼")
 fn("《诡秘之主》[爱潜水的乌贼].txt", "诡秘之主", "爱潜水的乌贼")
 fn("《大奉打更人》卖报小郎君.txt", "大奉打更人", "卖报小郎君")
-fn("会说话的肘子_第一序列.txt", "会说话的肘子", "第一序列", "（作者在前的下划线按书名_作者理解，已知局限）")
+fn("会说话的肘子_第一序列.txt", "第一序列", "会说话的肘子", "（作者_书名：右侧像书名、左侧像笔名 → 对调）")
+fn("天蚕土豆_斗破苍穹.txt", "斗破苍穹", "天蚕土豆", "（作者_书名：天蚕前缀 + 土豆后缀）")
+fn("爱潜水的乌贼-诡秘之主.txt", "诡秘之主", "爱潜水的乌贼")
+fn("诡秘之主-爱潜水的乌贼.txt", "诡秘之主", "爱潜水的乌贼", "（书名-作者不误调）")
+fn("第一序列_会说话的肘子.txt", "第一序列", "会说话的肘子")
+fn("唐家三少_斗罗大陆.txt", "斗罗大陆", "唐家三少")
+fn("大奉打更人_卖报小郎君.txt", "大奉打更人", "卖报小郎君")
+fn("我吃西红柿_吞噬星空.txt", "吞噬星空", "我吃西红柿", "（作者前缀 我吃 + 后缀 西红柿）")
+fn("张三_李四.txt", "张三", "李四", "（无信号：保持书名_作者）")
+
+// MARK: 书名 / 作者顺序：歧义标记 + 书源交叉核对
+check(P.parseFileName("张三_李四.txt").orderAmbiguous, "张三_李四 标记待核对")
+check(P.parseFileName("会说话的肘子_第一序列.txt").orderAmbiguous, "对调后仍标记待核对")
+check(!P.parseFileName("《斗破苍穹》作者：天蚕土豆.txt").orderAmbiguous, "明确标记不待核对")
+check(!P.parseFileName("斗破苍穹(天蚕土豆).txt").orderAmbiguous, "括号作者不待核对")
+check(!P.parseFileName("Harry Potter.txt").orderAmbiguous, "无分隔符不待核对")
+check(P.titleLikeness("第一序列") > 0, "第一序列像书名")
+check(P.titleLikeness("会说话的肘子") < 0, "会说话的肘子像笔名")
+check(P.titleLikeness("我的1979") > 0, "我的X 像书名（不算 X的Y 笔名）")
+eq(P.matchKey(" 《第一 序列》 "), "第一序列", "matchKey 去书名号空白")
+typealias R = (name: String, author: String)
+eq(P.orderVerdict(title: "会说话的肘子", author: "第一序列",
+                  results: [R("第一序列", "会说话的肘子"), R("第一序列", "会说话的肘子"), R("会说话的肘子", "")]), .swap, "核对：对调")
+eq(P.orderVerdict(title: "第一序列", author: "会说话的肘子",
+                  results: [R("第一序列", "会说话的肘子")]), .keep, "核对：保持")
+eq(P.orderVerdict(title: "张三", author: "李四", results: []), .unknown, "核对：无结果不动")
+eq(P.orderVerdict(title: "第一序列", author: "会说话的肘子",
+                  results: [R("第一序列", "别人")]), .unknown, "核对：同名书别的作者不算")
+eq(P.orderVerdict(title: "A书", author: "B人",
+                  results: [R("A书", ""), R("B人", "")]), .unknown, "核对：两边都只有书名 → 不动")
+eq(P.orderVerdict(title: "A书", author: "B人",
+                  results: [R("B人", ""), R("B人", ""), R("B人", "A书")]), .swap, "核对：多源只书名 + 一源全对 → 对调")
+eq(P.orderVerdict(title: "同", author: "同", results: [R("同", "同")]), .unknown, "核对：两边相同不判")
 
 // MARK: 文件名：注记清洗
 fn("斗破苍穹（1-500章）.txt", "斗破苍穹", nil)

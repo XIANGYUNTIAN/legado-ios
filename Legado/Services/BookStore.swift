@@ -283,6 +283,8 @@ final class BookStore: ObservableObject {
         book.originalFileName = original
         books.append(book)
         persist()
+        // 「作者_书名」等只靠分隔符切出的文件名：后台用书源搜索结果核对顺序，读反了静默改正
+        LocalMetaVerifier.shared.enqueueIfAmbiguous(book)
         return book
     }
 

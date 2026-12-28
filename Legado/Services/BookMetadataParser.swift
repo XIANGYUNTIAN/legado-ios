@@ -23,6 +23,9 @@ enum BookMetadataParser {
         var author: String?
         /// 书名可用但很弱（纯数字、download、新建文本文档…）：正文里有书名时让给正文
         var weak: Bool = false
+        /// 书名 / 作者只靠「_」「-」等分隔符切出（没有《》、作者：、by 等明确标记），先后顺序可能反了：
+        /// 导入后按书源搜索结果交叉核对（LocalMetaVerifier）
+        var orderAmbiguous: Bool = false
     }
 
     /// 正文开头扫描结果
@@ -267,12 +270,88 @@ enum BookMetadataParser {
                       let a = plausibleAuthor(right), a.count <= 12,
                       !a.contains(" ") || a.range(of: #"^[A-Za-z .]+$"#, options: .regularExpression) != nil
                 else { continue }
+                // 作者_书名（会说话的肘子_第一序列）：右边明显像书名、左边明显像笔名时对调
+                if shouldSwapAuthorFirst(left: left, right: a), let la = plausibleAuthor(left), la.count <= 12 {
+                    var m = finish(title: a, author: la)
+                    m.orderAmbiguous = true
+                    return m
+                }
                 author = a
                 t = left
-                break
+                var m = finish(title: t, author: author)
+                m.orderAmbiguous = plausibleAuthor(left).map { $0.count <= 12 } ?? false
+                return m
             }
         }
         return finish(title: t, author: author)
+    }
+
+    // MARK: - 书名 / 作者先后判定（分隔符切分时）
+
+    private static let titlePrefixes = ["我的", "我在", "我有", "重生", "穿越", "全球", "全民", "都市", "末世", "无限", "修真",
+                                        "万古", "星际", "诸天", "异世", "大明", "大唐", "大宋", "三国", "斗罗", "斗破", "神级",
+                                        "超级", "最强", "绝世", "史上", "从零", "开局", "快穿", "盗墓", "鬼吹灯", "诡秘"]
+    private static let titleSuffixes = ["记", "传", "录", "志", "诀", "经", "纪", "序列", "之主", "时代", "世界", "天下",
+                                        "江湖", "帝国", "纪元", "系统", "人生", "日常", "物语", "王座", "战记", "神座",
+                                        "仙途", "大道", "帝尊", "至尊", "神帝", "武神", "剑神", "仙帝", "天尊", "传说",
+                                        "传奇", "时光", "岁月", "之旅", "之路", "大陆", "苍穹", "乾坤", "长生", "修仙"]
+    private static let authorPrefixes = ["爱", "会", "一只", "我吃", "我是", "唐家", "辰东", "猫腻", "耳根", "天蚕"]
+    private static let authorSuffixes = ["君", "郎", "公子", "大大", "先生", "居士", "散人", "土豆", "乌贼", "肘子",
+                                         "西红柿", "三少", "老妖", "小妖", "喵", "猫", "鱼", "熊", "狐狸", "兔子", "道长",
+                                         "和尚", "书生", "老白", "老鬼", "小生", "酱", "桑", "大叔", "少爷"]
+
+    /// 「像书名」分：第X开头、书名常见前后缀、含「之」。负分 = 像笔名
+    static func titleLikeness(_ raw: String) -> Int {
+        let s = sanitize(raw)
+        guard !s.isEmpty else { return 0 }
+        var score = 0
+        if s.range(of: #"^第[0-9０-９零〇一二三四五六七八九十百千两]"#, options: .regularExpression) != nil { score += 2 }
+        if titlePrefixes.contains(where: { s.hasPrefix($0) }) { score += 1 }
+        if titleSuffixes.contains(where: { s.hasSuffix($0) }) { score += 1 }
+        if s.count >= 3, let r = s.range(of: "之"), r.lowerBound != s.startIndex, r.upperBound != s.endIndex { score += 1 }
+        // 笔名：「会说话的肘子」「爱潜水的乌贼」式 X的Y（Y 1~3 字、不以「我的」开头）
+        if !s.hasPrefix("我的"), s.range(of: #"^[^的]{1,5}的[^的]{1,3}$"#, options: .regularExpression) != nil { score -= 2 }
+        if authorPrefixes.contains(where: { s.hasPrefix($0) }) { score -= 1 }
+        if authorSuffixes.contains(where: { s.hasSuffix($0) }) { score -= 1 }
+        return score
+    }
+
+    /// 分隔符切分「左_右」：右边比左边像书名至少 2 分，且右边本身偏书名或左边明显是笔名（≤ -2）时，按「作者_书名」对调
+    static func shouldSwapAuthorFirst(left: String, right: String) -> Bool {
+        let l = titleLikeness(left), r = titleLikeness(right)
+        return r - l >= 2 && (r > 0 || l <= -2)
+    }
+
+    // MARK: - 书源交叉核对（LocalMetaVerifier 调用，纯逻辑）
+
+    enum OrderVerdict: Equatable { case keep, swap, unknown }
+
+    /// 比较用归一：去空白 / 标点 / 书名号，小写
+    static func matchKey(_ raw: String) -> String {
+        let s = sanitize(raw).lowercased()
+        return String(s.unicodeScalars.filter {
+            CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0)
+        }.map(Character.init))
+    }
+
+    /// 当前 (title, author) 与对调后的 (author, title) 哪个在书源搜索结果里成立。
+    /// 书名 + 作者都一致计 2 分；只有书名一致（结果没写作者）计 1 分；书名一致但作者是别人不计。
+    /// 一方 ≥ 2 分且领先 ≥ 2 分才下结论，否则 unknown（不动）。
+    static func orderVerdict(title: String, author: String, results: [(name: String, author: String)]) -> OrderVerdict {
+        let t = matchKey(title), a = matchKey(author)
+        guard !t.isEmpty, !a.isEmpty, t != a else { return .unknown }
+        var keep = 0, swap = 0
+        for r in results {
+            let n = matchKey(r.name), au = matchKey(r.author)
+            if n == t {
+                if au == a { keep += 2 } else if au.isEmpty { keep += 1 }
+            } else if n == a {
+                if au == t { swap += 2 } else if au.isEmpty { swap += 1 }
+            }
+        }
+        if keep >= 2, keep - swap >= 2 { return .keep }
+        if swap >= 2, swap - keep >= 2 { return .swap }
+        return .unknown
     }
 
     /// 书名号外剩下的文字里找作者：[作者] / （作者） / 「作者」
