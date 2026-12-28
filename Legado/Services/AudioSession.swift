@@ -409,14 +409,14 @@ final class AudioSession: ObservableObject {
 
         if let deadline = sleepDeadline, Date() >= deadline {
             sleepDeadline = nil
-            pause()
+            finishSleep()
             return
         }
         if isPlaying, duration > 0, AudioUrlResolver.isFinished(position: position, duration: duration) {
             if sleepAtEpisodeEnd {
                 sleepAtEpisodeEnd = false
-                pause()
                 position = duration
+                finishSleep()
                 return
             }
             if index + 1 < episodes.count {
@@ -429,6 +429,13 @@ final class AudioSession: ObservableObject {
         }
         persistPosition(force: false)
         updateNowPlaying()
+    }
+
+    /// 定时到点 / 本集结束：停止播放（保存进度）。不在播放页时整段退出（迷你条与锁屏「正在播放」一并消失）；
+    /// 播放页开着时只停在原处，避免页面被清空，下次点播放接着听。
+    private func finishSleep() {
+        pause()
+        if visiblePlayers == 0 { stop() }
     }
 
     private func persistPosition(force: Bool) {

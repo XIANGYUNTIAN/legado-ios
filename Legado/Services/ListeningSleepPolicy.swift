@@ -11,7 +11,7 @@ enum ListeningSleepPolicy {
     static let fadeWindow: TimeInterval = 45
     /// 渐弱最低音量
     static let minVolume: Float = 0.35
-    /// 到点后最多再读多久等句末（秒），超过直接在词边界暂停
+    /// 到点后最多再读多久等句末（秒），超过直接在词边界退出听书
     static let windDownLimit: TimeInterval = 12
 
     /// 自定义输入：「45」「45分钟」「1.5小时」「1小时30分」→ 分钟；不合法返回 nil
@@ -58,6 +58,30 @@ enum ListeningSleepPolicy {
         let enders = Set("。！？!?；;…\n".utf16)
         for i in lo..<hi where enders.contains(ns.character(at: i)) { return true }
         return false
+    }
+
+    /// 定时到点（或「本章结束停止」）后的收尾：始终是退出听书（停止朗读、收起听书条与锁屏），
+    /// 不是暂停。保存的朗读位置由这里给出。
+    enum StopPoint: Equatable {
+        /// 本段读完：位置记在下一段段首
+        case nextParagraph(Int)
+        /// 本章最后一段读完：位置记在章尾
+        case chapterEnd
+    }
+
+    /// 到点后等句末期间读完了一段（或本章结束停止时读完最后一段）
+    static func stopPointAfterParagraph(index: Int, count: Int) -> StopPoint {
+        index + 1 < count ? .nextParagraph(index + 1) : .chapterEnd
+    }
+
+    /// 到点后等句末期间每收到一次 willSpeak：跨过句末，或已等满 windDownLimit，就退出听书
+    static func shouldExitDuringWindDown(text: String, from: Int, to: Int, waited: TimeInterval) -> Bool {
+        waited >= windDownLimit || crossedSentenceEnd(text: text, from: from, to: to)
+    }
+
+    /// 定时剩余到点时的动作：只有正在朗读才等句末，其余（已暂停 / 加载中）直接退出
+    static func exitsImmediatelyAtTimeUp(isPlaying: Bool, hasUtterance: Bool) -> Bool {
+        !(isPlaying && hasUtterance)
     }
 
     /// 剩余时间短文案：≥ 1 分钟按分钟（向上取整），否则按秒

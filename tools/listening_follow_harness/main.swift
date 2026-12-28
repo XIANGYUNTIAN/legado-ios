@@ -221,6 +221,17 @@ do {
     check(L.lockScreenNote(deadlineRemaining: 600, pausedRemaining: nil, atChapterEnd: false) == "10 分钟后停止", "lock note deadline")
     check(L.lockScreenNote(deadlineRemaining: nil, pausedRemaining: 90, atChapterEnd: false) == "定时剩 2 分钟（已暂停）", "lock note paused")
     check(L.lockScreenNote(deadlineRemaining: nil, pausedRemaining: nil, atChapterEnd: false) == nil, "lock note none")
+    // 到点 / 本章结束：退出听书（不是暂停），位置记在下一段段首或章尾
+    check(L.stopPointAfterParagraph(index: 3, count: 10) == .nextParagraph(4), "stop point next paragraph")
+    check(L.stopPointAfterParagraph(index: 9, count: 10) == .chapterEnd, "stop point chapter end")
+    check(L.stopPointAfterParagraph(index: 0, count: 1) == .chapterEnd, "stop point single paragraph")
+    check(L.shouldExitDuringWindDown(text: "他走了。她留下", from: 0, to: 4, waited: 1), "wind-down exits at sentence end")
+    check(!L.shouldExitDuringWindDown(text: "他走了。她留下", from: 4, to: 6, waited: 1), "wind-down keeps reading mid-sentence")
+    check(L.shouldExitDuringWindDown(text: "没有句号的长句", from: 0, to: 3, waited: L.windDownLimit), "wind-down exits after limit")
+    check(L.exitsImmediatelyAtTimeUp(isPlaying: false, hasUtterance: true), "time-up while paused exits at once")
+    check(L.exitsImmediatelyAtTimeUp(isPlaying: true, hasUtterance: false), "time-up while loading exits at once")
+    check(!L.exitsImmediatelyAtTimeUp(isPlaying: true, hasUtterance: true), "time-up while speaking waits for sentence end")
+    check(L.lockScreenNote(deadlineRemaining: 30, pausedRemaining: nil, atChapterEnd: false) == "30 秒后停止", "lock note seconds")
 }
 
 if failures > 0 { print("\(failures) failure(s)"); exit(1) }

@@ -504,7 +504,7 @@ struct SpeechCustomSleepAlert: ViewModifier {
             }
             Button("取消", role: .cancel) { text = "" }
         } message: {
-            Text("输入 1–\(ListeningSleepPolicy.maxCustomMinutes) 分钟，到点读完当前句后暂停")
+            Text("输入 1–\(ListeningSleepPolicy.maxCustomMinutes) 分钟，到点读完当前句后退出听书")
         }
     }
 }
